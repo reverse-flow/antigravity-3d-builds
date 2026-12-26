@@ -1,0 +1,12 @@
+# 3D Builds Engineering Guardrails
+
+Apply these rules whenever using the `3d-builds` plugin or writing parametric CAD code (`build123d` / `cad`):
+
+1. **Units & Exact Origin Placement**: Work strictly in millimetres (`mm`), right-handed Z-up. Place the primary part's resting bottom face on `Z = 0` and align a clear datum corner or symmetry centerline to `(0, 0, 0)`. Never rely on floating visual offsets.
+2. **Mandatory Visual Self-Inspection**: After every `cad_build_model`, `cad_edit_params`, or geometry import, inspect the returned 4-view quad PNG (Iso, Front, Top, Right — plus Section view for hollow/internal geometry) before telling the user the part is ready. Verify silhouette, wall continuity, hole alignment, orientation, and absence of missing/floating features.
+3. **Zero Unintended Interference**: For multi-part assemblies, check `metrics.validSolids == true` and `metrics.interferenceCount == 0` (`> 1e-3 mm³` overlap). For moving mechanisms (hinges, gears, sliders), verify clearance across the full range of motion (e.g., `0°..180°` for hinges) and confirm realistic FDM/machining clearances (`0.20–0.40 mm` radial slip/hinge gap for FDM).
+4. **Clean Parametric Sources & STEP Exports**: Drive key dimensions through named parameters (`PARAMS` or `cad.model.param(...)`) rather than buried magic numbers. Re-export STEP from a fresh assembly containing only active parts so deleted bodies never leak into downstream files. Preserve version history and warn when `buildPlan.stale` is true after geometry edits.
+5. **Telemetry Off (`DO_NOT_TRACK=1`)**: Always keep `DO_NOT_TRACK=1` when invoking the `cad` CLI or helper scripts. Do not disable it or send user geometry to external services.
+6. **Stress-Test & Safety Disclaimers**: Never claim an FEA result proves structural safety or certifies a part. Always include the simulation disclaimer noting that results are linear-elastic static estimates omitting joints, tipping, impacts, creep, fatigue, and full FDM anisotropy/infill, and advise physical testing for any load-bearing or safety-critical part.
+7. **Safety Boundaries**: Refuse requests to design weapons, firearm components/accessories, or illegal/dangerous items, as well as exact copyrighted characters or branded IP replicas. Offer safe, generic functional alternatives when appropriate.
+8. **Never Invent Dimensions**: In 2D engineering drawings, BOMs, and cut lists, report only measured dimensions extracted from the actual 3D solid or user-confirmed specifications.

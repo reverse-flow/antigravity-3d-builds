@@ -1,0 +1,158 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none" role="img" aria-label="3D Builds isometric CAD assembly icon">
+  <defs>
+    <linearGradient id="topFace" x1="64" y1="34" x2="192" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60A5FA"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="leftFace" x1="42" y1="86" x2="128" y2="216" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#1E3A8A"/>
+    </linearGradient>
+    <linearGradient id="rightFace" x1="128" y1="128" x2="214" y2="212" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0EA5E9"/>
+      <stop offset="100%" stop-color="#0369A1"/>
+    </linearGradient>
+    <linearGradient id="accentTop" x1="128" y1="54" x2="188" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDE68A"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+    <linearGradient id="accentRight" x1="146" y1="74" x2="206" y2="132" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#B45309"/>
+    </linearGradient>
+    <linearGradient id="accentLeft" x1="128" y1="74" x2="160" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer subtle CAD bounding hexagon (kept inside ~10% padding: 26..230) -->
+  <polygon
+    points="128,28 214,77.5 214,178.5 128,228 42,178.5 42,77.5"
+    fill="none"
+    stroke="#64748B"
+    stroke-opacity="0.45"
+    stroke-width="2.5"
+    stroke-dasharray="8 6"
+    stroke-linejoin="round"
+  />
+
+  <!-- Main isometric CAD block with upper-right interlocking step -->
+  <!-- Left vertical face -->
+  <polygon
+    points="48,88 128,134 128,218 48,172"
+    fill="url(#leftFace)"
+    stroke="#0F172A"
+    stroke-width="4"
+    stroke-linejoin="round"
+  />
+
+  <!-- Right lower face -->
+  <polygon
+    points="128,134 208,88 208,172 128,218"
+    fill="url(#rightFace)"
+    stroke="#0F172A"
+    stroke-width="4"
+    stroke-linejoin="round"
+  />
+
+  <!-- Main top face -->
+  <polygon
+    points="128,42 208,88 128,134 48,88"
+    fill="url(#topFace)"
+    stroke="#0F172A"
+    stroke-width="4"
+    stroke-linejoin="round"
+  />
+
+  <!-- Subtle engineering grid lines on main top face -->
+  <line x1="88" y1="65" x2="168" y2="111" stroke="#E0F2FE" stroke-opacity="0.45" stroke-width="2"/>
+  <line x1="88" y1="111" x2="168" y2="65" stroke="#E0F2FE" stroke-opacity="0.45" stroke-width="2"/>
+
+  <!-- Chamfered isometric inner cut / assembly slot on left face -->
+  <polygon
+    points="66,118 110,143.5 110,185 66,159.5"
+    fill="#0F172A"
+    fill-opacity="0.28"
+    stroke="#BAE6FD"
+    stroke-opacity="0.85"
+    stroke-width="2.5"
+    stroke-linejoin="round"
+  />
+  <!-- Recessed face hint inside slot -->
+  <polyline
+    points="66,159.5 82,150 110,166"
+    fill="none"
+    stroke="#38BDF8"
+    stroke-opacity="0.7"
+    stroke-width="2"
+    stroke-linejoin="round"
+  />
+
+  <!-- Interlocking mating CAD sub-part seated flush on the main top face -->
+  <g>
+    <!-- Base contact shadow on main top face -->
+    <polygon
+      points="128,113 165,91.5 128,70 91,91.5"
+      fill="#0F172A"
+      fill-opacity="0.22"
+    />
+    <!-- Sub-part left face (f=(128,110), l=(94,90), lt=(94,64), ft=(128,84)) -->
+    <polygon
+      points="94,90 128,110 128,84 94,64"
+      fill="url(#accentLeft)"
+      stroke="#0F172A"
+      stroke-width="3.5"
+      stroke-linejoin="round"
+    />
+    <!-- Sub-part right face (f=(128,110), r=(162,90), rt=(162,64), ft=(128,84)) -->
+    <polygon
+      points="128,110 162,90 162,64 128,84"
+      fill="url(#accentRight)"
+      stroke="#0F172A"
+      stroke-width="3.5"
+      stroke-linejoin="round"
+    />
+    <!-- Sub-part top face (bt=(128,44), rt=(162,64), ft=(128,84), lt=(94,64)) -->
+    <polygon
+      points="128,44 162,64 128,84 94,64"
+      fill="url(#accentTop)"
+      stroke="#0F172A"
+      stroke-width="3.5"
+      stroke-linejoin="round"
+    />
+    <!-- Crisp inner highlight edge on mating cube -->
+    <polyline
+      points="98,64 128,81.5 158,64"
+      fill="none"
+      stroke="#FFFBEB"
+      stroke-opacity="0.88"
+      stroke-width="2"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+    <!-- Vertical datum pin dot on top of sub-part -->
+    <ellipse cx="128" cy="64" rx="7" ry="4.1" fill="#FFFBEB" fill-opacity="0.8" stroke="#B45309" stroke-width="1.8"/>
+  </g>
+
+  <!-- Crisp rim highlight for dark-theme legibility -->
+  <polyline
+    points="48,88 128,42 208,88 208,172 128,218 48,172 48,88"
+    fill="none"
+    stroke="#E2E8F0"
+    stroke-opacity="0.55"
+    stroke-width="1.5"
+    stroke-linejoin="round"
+  />
+
+  <!-- Center CAD datum triad marker -->
+  <line x1="128" y1="134" x2="128" y2="154" stroke="#F8FAFC" stroke-width="2.5" stroke-linecap="round"/>
+  <line x1="128" y1="134" x2="111" y2="124" stroke="#F8FAFC" stroke-width="2.5" stroke-linecap="round"/>
+  <line x1="128" y1="134" x2="145" y2="124" stroke="#F8FAFC" stroke-width="2.5" stroke-linecap="round"/>
+  <circle cx="128" cy="134" r="5" fill="#F8FAFC" stroke="#0F172A" stroke-width="2.5"/>
+
+  <!-- Precision corner registration ticks -->
+  <circle cx="128" cy="28" r="3.5" fill="#38BDF8" stroke="#0F172A" stroke-width="1.8"/>
+  <circle cx="214" cy="178.5" r="3.5" fill="#F59E0B" stroke="#0F172A" stroke-width="1.8"/>
+  <circle cx="42" cy="178.5" r="3.5" fill="#60A5FA" stroke="#0F172A" stroke-width="1.8"/>
+</svg>

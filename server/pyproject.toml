@@ -1,0 +1,35 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agy-3d-builds"
+version = "0.1.0"
+description = "Antigravity 3D Builds MCP App server wrapping cad/build123d with physics, FEA, print bed packing, drawings, and exports."
+requires-python = ">=3.12"
+dependencies = [
+    "cad[build123d]>=0.11.30",
+    "mcp>=2.0",
+    "pydantic>=2.0",
+    "trimesh",
+    "meshio",
+    "gmsh",
+    "scikit-fem",
+    "scipy",
+    "numpy",
+    "pillow",
+    "mujoco",
+    "ezdxf",
+    "reportlab",
+    "pytest",
+]
+
+[project.scripts]
+agy-3d-builds = "agy_3d_builds.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agy_3d_builds"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["../tests"]

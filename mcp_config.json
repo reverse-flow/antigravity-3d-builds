@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "studio": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/launcher.mjs",
+        "--plugin-root",
+        "${PLUGIN_ROOT}",
+        "--data-dir",
+        "${PLUGIN_DATA}"
+      ],
+      "env": {
+        "AGY_3D_PLUGIN_ROOT": "${PLUGIN_ROOT}",
+        "AGY_3D_DATA_DIR": "${PLUGIN_DATA}",
+        "DO_NOT_TRACK": "1"
+      }
+    }
+  }
+}

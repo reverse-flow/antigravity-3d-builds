@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+server/.venv/
+.venv/
+
+# Node
+ui/node_modules/
+node_modules/
+ui/.vite/
+
+# Runtime / builds / locks
+3d-builds/
+.bootstrap.lock
+*.tmp
+
+# Keep prebuilt single-file MCP App HTML bundles tracked!
+!dist/studio.html
+!dist/card.html
+
+# OS / IDE
+.DS_Store
+Thumbs.db

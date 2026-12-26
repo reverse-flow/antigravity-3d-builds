@@ -1,0 +1,31 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "3d-builds",
+  "displayName": "3D Builds",
+  "version": "0.1.0",
+  "description": "Parametric 3D CAD studio wrapping build123d and cad CLI with live viewer, MuJoCo physics, FEA stress tests, print beds, and drawings.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Design a parametric desk headphone clamp for a 25 mm tabletop with fillets and stress-test it under a 2 kg load",
+    "Create a 3-piece print-in-place butt hinge, verify zero collision across 0-180 degrees, and pack it onto a Bambu A1 bed",
+    "Build a Baltic birch plywood bookshelf organizer with a cut list, hardware BOM, and 1:1 tiled assembly templates"
+  ],
+  "author": {
+    "name": "reverse-flow",
+    "url": "https://github.com/reverse-flow"
+  },
+  "homepage": "https://github.com/reverse-flow/antigravity-3d-builds",
+  "repository": "https://github.com/reverse-flow/antigravity-3d-builds",
+  "license": "MIT",
+  "keywords": [
+    "3d",
+    "cad",
+    "3d-printing",
+    "build123d",
+    "fea",
+    "physics",
+    "step",
+    "3mf",
+    "stl"
+  ]
+}
