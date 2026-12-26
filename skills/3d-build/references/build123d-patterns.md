@@ -80,8 +80,10 @@ if sketch and sketch.get("shapes"):
         with bd.BuildSketch(bd.Plane.XY):
             for sh in sketch["shapes"]:
                 if sh["type"] == "rect":
-                    with bd.Locations((sh["x"] + sh["w"] / 2, sh["y"] + sh["h"] / 2)):
-                        bd.Rectangle(sh["w"], sh["h"])
+                    rw = sh.get("width", sh.get("w", 10.0))
+                    rh = sh.get("height", sh.get("h", 10.0))
+                    with bd.Locations((sh["x"] + rw / 2, sh["y"] + rh / 2)):
+                        bd.Rectangle(rw, rh)
                 elif sh["type"] == "circle":
                     with bd.Locations((sh["cx"], sh["cy"])):
                         bd.Circle(sh["r"])

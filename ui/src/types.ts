@@ -50,6 +50,7 @@ export interface SketchShape {
   r?: number;
   startAngle?: number;
   endAngle?: number;
+  ccw?: boolean;
   closed?: boolean;
 }
 
@@ -112,6 +113,10 @@ export interface PhysicsBody {
   bbox?: BBox;
   color?: string;
   fixed?: boolean;
+  hull?: {
+    vertices: number[][];
+    faces: number[][];
+  };
   hullVertices?: number[];
   hullIndices?: number[];
   position?: [number, number, number];

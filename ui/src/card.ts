@@ -84,18 +84,19 @@ class SummaryCardApp {
 
   private async openInStudio(): Promise<void> {
     const pid = this.data?.projectId ?? this.data?.id;
+    // Prefer sendMessage so Antigravity invokes cad_open_studio in the host and opens the aux_pane.
+    if (this.bridge.getCapabilities().canSendMessage) {
+      const ok = await this.bridge.sendMessage(
+        pid ? `Open project "${pid}" in 3D Builds Studio.` : "Open 3D Builds Studio.",
+      );
+      if (ok) return;
+    }
     if (this.bridge.getCapabilities().canCallServerTool) {
       try {
         await this.bridge.callTool("cad_open_studio", pid ? { project_id: pid } : {});
-        return;
       } catch {
-        // Fallback to message if host denies tool call
+        // Ignore if host denies server tool call
       }
-    }
-    if (this.bridge.getCapabilities().canSendMessage) {
-      await this.bridge.sendMessage(
-        pid ? `Open project "${pid}" in 3D Builds Studio.` : "Open 3D Builds Studio.",
-      );
     }
   }
 

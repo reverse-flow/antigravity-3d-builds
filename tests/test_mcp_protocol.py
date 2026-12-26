@@ -83,8 +83,8 @@ class MCPStdioClient:
                 continue
             try:
                 data = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+            except json.JSONDecodeError as exc:
+                raise AssertionError(f"Non-JSON line leaked onto MCP stdout during {method}: {line!r} ({exc})") from exc
             if data.get("id") == req_id:
                 if "error" in data:
                     raise RuntimeError(f"MCP error on {method}: {data['error']}")
@@ -113,14 +113,17 @@ class MCPStdioClient:
 @pytest.fixture
 def mcp_client(tmp_path: Path):
     data_dir = tmp_path / "mcp_data"
+    ws_dir = tmp_path / "workspace"
     data_dir.mkdir(parents=True, exist_ok=True)
+    ws_dir.mkdir(parents=True, exist_ok=True)
     launcher = REPO_ROOT / "scripts" / "launcher.mjs"
     assert launcher.exists(), "scripts/launcher.mjs is missing"
 
     client = MCPStdioClient(
         ["node", str(launcher), "--plugin-root", str(REPO_ROOT), "--data-dir", str(data_dir)],
-        cwd=REPO_ROOT,
+        cwd=ws_dir,
     )
+    client.workspace_dir = ws_dir  # type: ignore[attr-defined]
     try:
         init_res = client.request(
             "initialize",
@@ -216,14 +219,16 @@ def test_end_to_end_tool_workflow_and_payload_limits(mcp_client: MCPStdioClient,
         assert raw_size < MAX_MODEL_RESULT_BYTES, f"{name} payload {raw_size} bytes exceeds 1 MiB cap"
         return res
 
-    # 1. Cold start cad_open_studio({})
+    # 1. Cold start cad_open_studio({}) must NOT eagerly create ./3d-builds/
     open_res = call_model_tool("cad_open_studio", {})
     assert "content" in open_res
+    assert not (mcp_client.workspace_dir / "3d-builds").exists(), "cad_open_studio eagerly created ./3d-builds/"  # type: ignore[attr-defined]
 
-    # 2. Build a simple parametric cantilever bracket
+    # 2. Build a simple parametric cantilever bracket (including noisy print() to verify stdout stays pure JSON-RPC)
     code = """
 import build123d as bd
 
+print("NOISY DEBUG STDOUT FROM MODEL.PY")
 L = float(PARAMS.get("length", 60.0))
 W = float(PARAMS.get("width", 20.0))
 H = float(PARAMS.get("height", 8.0))
@@ -297,3 +302,29 @@ result = BuildOutput(
 
     # 10. cad_show_summary_card
     call_model_tool("cad_show_summary_card", {"project_id": pid})
+
+    # 11. Concurrent requests on the same project (step export + state read + param update)
+    req_ids: list[int] = []
+    for tool_name, tool_args in (
+        ("app_export_artifact", {"project_id": pid, "format": "step"}),
+        ("app_get_studio_state", {"project_id": pid}),
+        ("app_update_params", {"project_id": pid, "updates": {"length": 80.0}}),
+    ):
+        rid = mcp_client._next_id
+        mcp_client._next_id += 1
+        req_ids.append(rid)
+        mcp_client.send({"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {"name": tool_name, "arguments": tool_args}})
+
+    seen: dict[int, dict[str, Any]] = {}
+    assert mcp_client.proc.stdout is not None
+    while len(seen) < len(req_ids):
+        raw_line = mcp_client.proc.stdout.readline()
+        assert raw_line, "MCP server closed stdout prematurely during concurrent calls"
+        raw_line = raw_line.strip()
+        if not raw_line:
+            continue
+        msg = json.loads(raw_line)  # Fails immediately if any non-JSON leaks onto stdout
+        if msg.get("id") in req_ids:
+            assert "error" not in msg, f"JSON-RPC error: {msg}"
+            assert not msg["result"].get("isError"), f"Tool error: {msg['result']}"
+            seen[msg["id"]] = msg["result"]

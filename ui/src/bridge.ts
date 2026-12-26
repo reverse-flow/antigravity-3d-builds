@@ -96,7 +96,8 @@ export class StudioBridge {
     const displayMode = String(ctx.displayMode ?? ctx["com.google.antigravity/displayMode"] ?? "inline");
     const isGlobalMode = displayMode === "global";
 
-    const resourcesExt = ctx["com.google.antigravity/resources"] as
+    const resourcesExt = (ctx["com.google.antigravity/resources"] ??
+      (caps.experimental as Record<string, unknown> | undefined)?.["com.google.antigravity/resources"]) as
       | { write?: boolean; read?: boolean }
       | undefined;
 
@@ -362,12 +363,22 @@ export class StudioBridge {
       throw new Error("Host unavailable for resource write");
     }
     const reqApp = this.app as unknown as {
-      request: (payload: { method: string; params: Record<string, unknown> }) => Promise<unknown>;
+      request: (payload: { method: string; params: Record<string, unknown> }, schema: unknown) => Promise<unknown>;
     };
-    await reqApp.request({
-      method: "com.google.antigravity/resources/write",
-      params: { uri, blob: base64, mimeType },
-    });
+    const anyResultSchema = {
+      "~standard": {
+        version: 1 as const,
+        vendor: "agy-3d-builds",
+        validate: (value: unknown) => ({ value }),
+      },
+    };
+    await reqApp.request(
+      {
+        method: "com.google.antigravity/resources/write",
+        params: { uri, blob: base64, mimeType },
+      },
+      anyResultSchema,
+    );
   }
 }
 

@@ -23,7 +23,10 @@ export class PhysicsController {
 
   // Tier 1: cannon-es
   private world: CANNON.World | null = null;
+  private worldAnchor: CANNON.Body | null = null;
   private links = new Map<string, SimBodyLink>();
+  private sliders: Array<{ link: SimBodyLink; axis: THREE.Vector3; initPosMm: THREE.Vector3; limits: [number, number] | null }> = [];
+  private gears: Array<{ bodyA: SimBodyLink; bodyB: SimBodyLink; axis: THREE.Vector3; ratio: number }> = [];
   private paused = false;
   private dragBody: CANNON.Body | null = null;
   private dragTarget: CANNON.Body | null = null;
@@ -35,7 +38,7 @@ export class PhysicsController {
   private replayTime = 0;
   private replaySpeed = 1;
   private replayPlaying = false;
-  private replayPosScale = 1; // auto-detect meters vs mm
+  private replayPosScale = 1; // backend always emits mm
   private onReplayTick?: (t: number, duration: number) => void;
 
   constructor(cadScene: CadScene) {
@@ -50,24 +53,8 @@ export class PhysicsController {
 
   setPhysicsState(state: PhysicsState | null): void {
     this.physicsState = state;
-    if (state?.mujocoFrames?.length) {
-      // Detect whether MuJoCo frame positions are in meters or mm relative to assembly size
-      const size = new THREE.Vector3();
-      this.cadScene.getAssemblyBox().getSize(size);
-      const maxAssy = Math.max(size.x, size.y, size.z, 1);
-      let maxFrameMag = 0;
-      for (const f of state.mujocoFrames.slice(0, 8)) {
-        for (const pose of Object.values(f.poses ?? {})) {
-          maxFrameMag = Math.max(
-            maxFrameMag,
-            Math.abs(pose.pos[0]),
-            Math.abs(pose.pos[1]),
-            Math.abs(pose.pos[2]),
-          );
-        }
-      }
-      this.replayPosScale = maxAssy > 5 && maxFrameMag > 0 && maxFrameMag < 5 ? M_TO_MM : 1;
-    }
+    // Backend physics_engine.py always outputs mujocoFrames positions in millimeters.
+    this.replayPosScale = 1;
     if (this.mode === "live") {
       this.buildCannonWorld();
     }
@@ -79,6 +66,10 @@ export class PhysicsController {
 
   isPaused(): boolean {
     return this.paused;
+  }
+
+  getReplaySpeed(): number {
+    return this.replaySpeed;
   }
 
   getReplayDuration(): number {
@@ -225,7 +216,14 @@ export class PhysicsController {
     // CANNON.Plane faces +Z natively — matches Three.js Z-up!
     world.addBody(ground);
 
+    // Static world anchor at origin for ground-pinned joints.
+    const worldAnchor = new CANNON.Body({ mass: 0, type: CANNON.Body.STATIC });
+    world.addBody(worldAnchor);
+    this.worldAnchor = worldAnchor;
+
     this.links.clear();
+    this.sliders = [];
+    this.gears = [];
     const entries = this.cadScene.getPartEntries();
     const bodySpecs = new Map<string, PhysicsBody>();
     for (const b of this.physicsState?.bodies ?? []) {
@@ -251,7 +249,7 @@ export class PhysicsController {
       );
       const isStatic = Boolean(spec?.fixed);
 
-      const shape = this.buildShapeForBody(spec, sizeMm, centerMm, comMm);
+      const { shape, offset } = this.buildShapeAndOffset(spec, sizeMm, centerMm, comMm);
       const body = new CANNON.Body({
         mass: isStatic ? 0 : massKg,
         type: isStatic ? CANNON.Body.STATIC : CANNON.Body.DYNAMIC,
@@ -259,7 +257,7 @@ export class PhysicsController {
         linearDamping: 0.04,
         angularDamping: 0.08,
       });
-      body.addShape(shape, this.getShapeOffset(spec, centerMm, comMm));
+      body.addShape(shape, offset);
       world.addBody(body);
 
       this.links.set(partId, {
@@ -271,7 +269,7 @@ export class PhysicsController {
       });
     }
 
-    // Add joints (hinge/revolute, fixed, gear approximation)
+    // Add joints (fixed, hinge/revolute, ball, slider/prismatic, gear, including parent === "world")
     for (const j of this.physicsState?.joints ?? []) {
       this.addJoint(world, j);
     }
@@ -279,13 +277,42 @@ export class PhysicsController {
     this.world = world;
   }
 
-  private buildShapeForBody(
+  private buildShapeAndOffset(
     spec: PhysicsBody | undefined,
     sizeMm: THREE.Vector3,
-    _centerMm: THREE.Vector3,
+    centerMm: THREE.Vector3,
     comMm: THREE.Vector3,
-  ): CANNON.Shape {
-    // Use simplified convex hull if valid and clean, else box collider (robust & fast)
+  ): { shape: CANNON.Shape; offset: CANNON.Vec3 } {
+    const zeroOffset = new CANNON.Vec3(0, 0, 0);
+
+    // Server physics_engine.py emits spec.hull = { vertices: [x,y,z][], faces: [i,j,k][] }
+    if (
+      spec?.hull?.vertices &&
+      spec.hull.faces &&
+      spec.hull.vertices.length >= 4 &&
+      spec.hull.faces.length >= 4 &&
+      spec.hull.vertices.length <= 64
+    ) {
+      try {
+        const verts = spec.hull.vertices.map(
+          (v) =>
+            new CANNON.Vec3(
+              (v[0] - comMm.x) * MM_TO_M,
+              (v[1] - comMm.y) * MM_TO_M,
+              (v[2] - comMm.z) * MM_TO_M,
+            ),
+        );
+        const faces = spec.hull.faces.map((f) => [f[0], f[1], f[2]]);
+        return {
+          shape: new CANNON.ConvexPolyhedron({ vertices: verts, faces }),
+          offset: zeroOffset,
+        };
+      } catch {
+        // Fallback to box below with consistent box center offset
+      }
+    }
+
+    // Legacy flat hullVertices / hullIndices format
     if (
       spec?.hullVertices &&
       spec.hullIndices &&
@@ -308,67 +335,109 @@ export class PhysicsController {
         for (let i = 0; i + 2 < spec.hullIndices.length; i += 3) {
           faces.push([spec.hullIndices[i], spec.hullIndices[i + 1], spec.hullIndices[i + 2]]);
         }
-        return new CANNON.ConvexPolyhedron({ vertices: verts, faces });
+        return {
+          shape: new CANNON.ConvexPolyhedron({ vertices: verts, faces }),
+          offset: zeroOffset,
+        };
       } catch {
-        // Fallback to box below
+        // Fallback to box below with consistent box center offset
       }
     }
-    return new CANNON.Box(
-      new CANNON.Vec3(
-        Math.max(0.002, (sizeMm.x * 0.5) * MM_TO_M),
-        Math.max(0.002, (sizeMm.y * 0.5) * MM_TO_M),
-        Math.max(0.002, (sizeMm.z * 0.5) * MM_TO_M),
-      ),
-    );
-  }
 
-  private getShapeOffset(
-    spec: PhysicsBody | undefined,
-    centerMm: THREE.Vector3,
-    comMm: THREE.Vector3,
-  ): CANNON.Vec3 {
-    if (spec?.hullVertices?.length && spec.hullVertices.length / 3 <= 64) {
-      return new CANNON.Vec3(0, 0, 0);
-    }
-    return new CANNON.Vec3(
-      (centerMm.x - comMm.x) * MM_TO_M,
-      (centerMm.y - comMm.y) * MM_TO_M,
-      (centerMm.z - comMm.z) * MM_TO_M,
-    );
+    return {
+      shape: new CANNON.Box(
+        new CANNON.Vec3(
+          Math.max(0.002, (sizeMm.x * 0.5) * MM_TO_M),
+          Math.max(0.002, (sizeMm.y * 0.5) * MM_TO_M),
+          Math.max(0.002, (sizeMm.z * 0.5) * MM_TO_M),
+        ),
+      ),
+      offset: new CANNON.Vec3(
+        (centerMm.x - comMm.x) * MM_TO_M,
+        (centerMm.y - comMm.y) * MM_TO_M,
+        (centerMm.z - comMm.z) * MM_TO_M,
+      ),
+    };
   }
 
   private addJoint(world: CANNON.World, joint: PhysicsJoint): void {
     const childLink = this.links.get(joint.child);
     if (!childLink) return;
-    const parentLink = joint.parent === "world" ? null : this.links.get(joint.parent);
+    const isWorldParent = !joint.parent || joint.parent === "world";
+    const parentLink = isWorldParent ? null : this.links.get(joint.parent);
+    const parentBody = parentLink ? parentLink.body : isWorldParent ? this.worldAnchor : null;
+    if (!parentBody) return;
+    const parentComMm = parentLink ? parentLink.comMm : new THREE.Vector3(0, 0, 0);
 
-    if (joint.type === "fixed" && parentLink) {
-      world.addConstraint(new CANNON.LockConstraint(parentLink.body, childLink.body));
+    const anchor = joint.anchor ?? [childLink.comMm.x, childLink.comMm.y, childLink.comMm.z];
+    const axisArr = joint.axis ?? [0, 0, 1];
+    const axisVec = new THREE.Vector3(axisArr[0], axisArr[1], axisArr[2]);
+    if (axisVec.lengthSq() < 1e-8) axisVec.set(0, 0, 1);
+    else axisVec.normalize();
+
+    if (joint.type === "fixed") {
+      world.addConstraint(new CANNON.LockConstraint(parentBody, childLink.body));
       return;
     }
 
-    if ((joint.type === "hinge" || joint.type === "revolute") && parentLink) {
-      const anchor = joint.anchor ?? [childLink.comMm.x, childLink.comMm.y, childLink.comMm.z];
-      const axis = joint.axis ?? [0, 0, 1];
+    if (joint.type === "hinge" || joint.type === "revolute") {
       const pivotA = new CANNON.Vec3(
-        (anchor[0] - parentLink.comMm.x) * MM_TO_M,
-        (anchor[1] - parentLink.comMm.y) * MM_TO_M,
-        (anchor[2] - parentLink.comMm.z) * MM_TO_M,
+        (anchor[0] - parentComMm.x) * MM_TO_M,
+        (anchor[1] - parentComMm.y) * MM_TO_M,
+        (anchor[2] - parentComMm.z) * MM_TO_M,
       );
       const pivotB = new CANNON.Vec3(
         (anchor[0] - childLink.comMm.x) * MM_TO_M,
         (anchor[1] - childLink.comMm.y) * MM_TO_M,
         (anchor[2] - childLink.comMm.z) * MM_TO_M,
       );
-      const cAxis = new CANNON.Vec3(axis[0], axis[1], axis[2]);
+      const cAxis = new CANNON.Vec3(axisVec.x, axisVec.y, axisVec.z);
       world.addConstraint(
-        new CANNON.HingeConstraint(parentLink.body, childLink.body, {
+        new CANNON.HingeConstraint(parentBody, childLink.body, {
           pivotA,
           pivotB,
           axisA: cAxis,
           axisB: cAxis,
         }),
       );
+      return;
+    }
+
+    if (joint.type === "ball") {
+      const pivotA = new CANNON.Vec3(
+        (anchor[0] - parentComMm.x) * MM_TO_M,
+        (anchor[1] - parentComMm.y) * MM_TO_M,
+        (anchor[2] - parentComMm.z) * MM_TO_M,
+      );
+      const pivotB = new CANNON.Vec3(
+        (anchor[0] - childLink.comMm.x) * MM_TO_M,
+        (anchor[1] - childLink.comMm.y) * MM_TO_M,
+        (anchor[2] - childLink.comMm.z) * MM_TO_M,
+      );
+      world.addConstraint(
+        new CANNON.PointToPointConstraint(parentBody, pivotA, childLink.body, pivotB),
+      );
+      return;
+    }
+
+    if (joint.type === "prismatic" || joint.type === "slider") {
+      childLink.body.angularFactor.set(0, 0, 0);
+      this.sliders.push({
+        link: childLink,
+        axis: axisVec,
+        initPosMm: childLink.comMm.clone(),
+        limits: joint.limits ?? null,
+      });
+      return;
+    }
+
+    if (joint.type === "gear" && parentLink) {
+      this.gears.push({
+        bodyA: parentLink,
+        bodyB: childLink,
+        axis: axisVec,
+        ratio: Number.isFinite(joint.ratio) ? Number(joint.ratio) : -1,
+      });
     }
   }
 
@@ -439,6 +508,53 @@ export class PhysicsController {
   private step(dt: number): void {
     if (this.mode === "live" && this.world && !this.paused) {
       this.world.step(1 / 60, dt, 3);
+
+      // Enforce prismatic/slider axes & limits
+      for (const s of this.sliders) {
+        const b = s.link.body;
+        const initM = s.initPosMm.clone().multiplyScalar(MM_TO_M);
+        const rel = new THREE.Vector3(
+          b.position.x - initM.x,
+          b.position.y - initM.y,
+          b.position.z - initM.z,
+        );
+        let proj = rel.dot(s.axis);
+        let velProj = new THREE.Vector3(b.velocity.x, b.velocity.y, b.velocity.z).dot(s.axis);
+        if (s.limits) {
+          const minM = s.limits[0] * MM_TO_M;
+          const maxM = s.limits[1] * MM_TO_M;
+          if (proj < minM) {
+            proj = minM;
+            velProj = Math.max(0, velProj);
+          } else if (proj > maxM) {
+            proj = maxM;
+            velProj = Math.min(0, velProj);
+          }
+        }
+        b.position.set(
+          initM.x + s.axis.x * proj,
+          initM.y + s.axis.y * proj,
+          initM.z + s.axis.z * proj,
+        );
+        b.velocity.set(s.axis.x * velProj, s.axis.y * velProj, s.axis.z * velProj);
+        b.angularVelocity.setZero();
+      }
+
+      // Approximate gear ratio coupling along the shared axis
+      for (const g of this.gears) {
+        const wa = new THREE.Vector3(
+          g.bodyA.body.angularVelocity.x,
+          g.bodyA.body.angularVelocity.y,
+          g.bodyA.body.angularVelocity.z,
+        ).dot(g.axis);
+        const wbTarget = wa * g.ratio;
+        g.bodyB.body.angularVelocity.set(
+          g.axis.x * wbTarget,
+          g.axis.y * wbTarget,
+          g.axis.z * wbTarget,
+        );
+      }
+
       for (const link of this.links.values()) {
         const entry = this.cadScene.getPartEntries().get(link.partId);
         if (!entry) continue;

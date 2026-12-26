@@ -23,6 +23,7 @@ export interface TryPanelCallbacks {
     partId: string;
     material: string;
     infillPercent: number;
+    layerDirection: "xy" | "z";
     loadN: number;
     loadAxis: [number, number, number];
     fixedSelector: string;
@@ -30,6 +31,7 @@ export interface TryPanelCallbacks {
   }) => Promise<void>;
   onToggleFeaOverlay: (show: boolean) => void;
   isFeaOverlayVisible: () => boolean;
+  getPhysicsState?: () => { mode: PhysicsMode; paused: boolean };
   isStandalone: boolean;
 }
 
@@ -40,6 +42,7 @@ export class TryPanel {
   private selectedPartId = "";
   private material = "PLA";
   private infillPercent = 40;
+  private layerDirection: "xy" | "z" = "xy";
   private loadN = 50;
   private loadAxisKey = "-Z";
   private fixedSelector = "min_x";
@@ -72,8 +75,10 @@ export class TryPanel {
         if (typeof project.fea.infillPercent === "number" && Number.isFinite(project.fea.infillPercent)) {
           this.infillPercent = project.fea.infillPercent;
         }
+        this.layerDirection = project.fea.layerDirection === "z" ? "z" : "xy";
       } else {
         this.selectedPartId = project.parts[0]?.id ?? "";
+        this.layerDirection = "xy";
       }
     } else if (!this.selectedPartId && project.parts.length > 0) {
       this.selectedPartId = project.parts[0].id;
@@ -193,12 +198,21 @@ export class TryPanel {
           </label>
         </div>
 
-        <label class="field-row">
-          <span class="kpi-label">Load Axis</span>
-          <select class="select-input" id="fea-axis">
-            ${LOAD_AXES.map((a) => `<option value="${a.value}" ${a.value === this.loadAxisKey ? "selected" : ""}>${a.label}</option>`).join("")}
-          </select>
-        </label>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+          <label class="field-row">
+            <span class="kpi-label">Load Axis</span>
+            <select class="select-input" id="fea-axis">
+              ${LOAD_AXES.map((a) => `<option value="${a.value}" ${a.value === this.loadAxisKey ? "selected" : ""}>${a.label}</option>`).join("")}
+            </select>
+          </label>
+          <label class="field-row">
+            <span class="kpi-label">Layer Dir</span>
+            <select class="select-input" id="fea-layer-dir">
+              <option value="xy" ${this.layerDirection === "xy" ? "selected" : ""}>XY (Flat)</option>
+              <option value="z" ${this.layerDirection === "z" ? "selected" : ""}>Z (Vertical)</option>
+            </select>
+          </label>
+        </div>
 
         ${
           this.callbacks.isStandalone
@@ -210,11 +224,16 @@ export class TryPanel {
       </div>
     `;
 
+    const rerenderLive = () => {
+      const live = this.callbacks.getPhysicsState?.() ?? { mode: physicsMode, paused: physicsPaused };
+      this.render(container, project, live.mode, live.paused);
+    };
+
     // Bind events
     container.querySelectorAll<HTMLButtonElement>("[data-phys-tab]").forEach((btn) => {
       btn.addEventListener("click", () => {
         this.subMode = btn.dataset.physTab as "live" | "mujoco";
-        this.render(container, project, physicsMode, physicsPaused);
+        rerenderLive();
       });
     });
 
@@ -226,7 +245,6 @@ export class TryPanel {
       else this.callbacks.onTogglePause();
     });
     container.querySelector("#ph-reset")?.addEventListener("click", () => {
-      this.callbacks.onResetPhysics();
       this.callbacks.onStopPhysics();
     });
 
@@ -238,12 +256,12 @@ export class TryPanel {
     });
     container.querySelector("#mj-run")?.addEventListener("click", async () => {
       this.busyMujoco = true;
-      this.render(container, project, physicsMode, physicsPaused);
+      rerenderLive();
       try {
         await this.callbacks.onRunMujoco({ durationS: this.durationS, crankRpm: this.crankRpm });
       } finally {
         this.busyMujoco = false;
-        this.render(container, project, physicsMode, physicsPaused);
+        rerenderLive();
       }
     });
     container.querySelector("#mj-play")?.addEventListener("click", () => this.callbacks.onStartReplay());
@@ -272,19 +290,23 @@ export class TryPanel {
     container.querySelector("#fea-axis")?.addEventListener("change", (e) => {
       this.loadAxisKey = (e.target as HTMLSelectElement).value;
     });
+    container.querySelector("#fea-layer-dir")?.addEventListener("change", (e) => {
+      this.layerDirection = (e.target as HTMLSelectElement).value === "z" ? "z" : "xy";
+    });
     container.querySelector("#fea-toggle-btn")?.addEventListener("click", () => {
       this.callbacks.onToggleFeaOverlay(!this.callbacks.isFeaOverlayVisible());
-      this.render(container, project, physicsMode, physicsPaused);
+      rerenderLive();
     });
     container.querySelector("#fea-run")?.addEventListener("click", async () => {
       const axis = LOAD_AXES.find((a) => a.value === this.loadAxisKey)?.vec ?? [0, 0, -1];
       this.busyFea = true;
-      this.render(container, project, physicsMode, physicsPaused);
+      rerenderLive();
       try {
         await this.callbacks.onRunFea({
           partId: this.selectedPartId || project.parts[0].id,
           material: this.material,
           infillPercent: this.infillPercent,
+          layerDirection: this.layerDirection,
           loadN: this.loadN,
           loadAxis: axis,
           fixedSelector: this.fixedSelector,
@@ -292,7 +314,7 @@ export class TryPanel {
         });
       } finally {
         this.busyFea = false;
-        this.render(container, project, physicsMode, physicsPaused);
+        rerenderLive();
       }
     });
   }

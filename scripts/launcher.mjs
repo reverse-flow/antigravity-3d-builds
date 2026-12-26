@@ -54,7 +54,9 @@ function venvPython(venvDir) {
 
 function isRunnablePython(pyPath) {
   if (!pyPath || !fs.existsSync(pyPath)) return false;
-  const res = spawnSync(pyPath, ["-c", "import agy_3d_builds.server"], {
+  const probe =
+    "import importlib.util, sys; mods=('agy_3d_builds.server','build123d','mcp'); sys.exit(0 if all(importlib.util.find_spec(m) for m in mods) else 1)";
+  const res = spawnSync(pyPath, ["-c", probe], {
     stdio: "ignore",
     env: { ...process.env, DO_NOT_TRACK: "1" },
   });
@@ -67,6 +69,36 @@ function sha256File(filePath) {
   return hash.digest("hex");
 }
 
+function computeServerHash(serverDir) {
+  const hash = crypto.createHash("sha256");
+  const pyproject = path.join(serverDir, "pyproject.toml");
+  if (fs.existsSync(pyproject)) {
+    hash.update(fs.readFileSync(pyproject));
+  }
+  const srcDir = path.join(serverDir, "src", "agy_3d_builds");
+  if (fs.existsSync(srcDir)) {
+    const entries = fs
+      .readdirSync(srcDir)
+      .filter((n) => n.endsWith(".py"))
+      .sort();
+    for (const name of entries) {
+      hash.update(name);
+      hash.update(fs.readFileSync(path.join(srcDir, name)));
+    }
+  }
+  return hash.digest("hex");
+}
+
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code === "EPERM");
+  }
+}
+
 function sleepSync(ms) {
   const sab = new SharedArrayBuffer(4);
   const ia = new Int32Array(sab);
@@ -74,6 +106,7 @@ function sleepSync(ms) {
 }
 
 function acquireLock(lockPath, timeoutMs = 120_000) {
+  const maxStaleMs = 15 * 60 * 1000;
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -84,6 +117,19 @@ function acquireLock(lockPath, timeoutMs = 120_000) {
       return true;
     } catch (err) {
       if (err && err.code !== "EEXIST") throw err;
+      try {
+        const stat = fs.statSync(lockPath);
+        const ageMs = Date.now() - stat.mtimeMs;
+        const pidText = fs.readFileSync(lockPath, "utf8").trim();
+        const pid = Number.parseInt(pidText, 10);
+        if (ageMs > maxStaleMs || (pidText && !isProcessAlive(pid))) {
+          log(`Removing stale bootstrap lock (pid=${pidText || "unknown"}, age=${Math.round(ageMs / 1000)}s)`);
+          fs.unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        // Lock disappeared or cannot be read; retry acquire on next loop iteration.
+      }
       sleepSync(250);
     }
   }
@@ -99,20 +145,35 @@ function releaseLock(lockPath) {
 }
 
 function findCommand(candidates) {
+  const seen = new Set();
   for (const cmd of candidates) {
+    if (!cmd || seen.has(cmd)) continue;
+    seen.add(cmd);
     const res = spawnSync(cmd, ["--version"], { stdio: "ignore" });
     if (res.status === 0) return cmd;
   }
   return null;
 }
 
+function uvCandidates() {
+  const home = process.env.HOME || process.env.USERPROFILE || "";
+  const list = ["uv"];
+  if (home) {
+    list.push(path.join(home, ".local", "bin", "uv"));
+    list.push(path.join(home, ".cargo", "bin", "uv"));
+  }
+  list.push("/opt/homebrew/bin/uv", "/usr/local/bin/uv", "/opt/pipx/bin/uv");
+  return list;
+}
+
 function bootstrapVenv(pluginRoot, dataDir) {
   const serverDir = path.join(pluginRoot, "server");
-  const pyproject = path.join(serverDir, "pyproject.toml");
   const targetVenv = path.join(dataDir, "venv");
   const stampFile = path.join(targetVenv, ".pyproject.sha256");
   const lockFile = path.join(dataDir, ".venv-bootstrap.lock");
-  const expectedHash = fs.existsSync(pyproject) ? sha256File(pyproject) : "";
+  const expectedHash = fs.existsSync(path.join(serverDir, "pyproject.toml"))
+    ? computeServerHash(serverDir)
+    : "";
 
   const py = venvPython(targetVenv);
   if (
@@ -140,17 +201,17 @@ function bootstrapVenv(pluginRoot, dataDir) {
       return py;
     }
 
-    const uvCmd = findCommand(["uv", "/opt/pipx/bin/uv"]);
+    const uvCmd = findCommand(uvCandidates());
     const env = { ...process.env, DO_NOT_TRACK: "1" };
 
     if (uvCmd) {
       log(`Using ${uvCmd} to create venv and install ${serverDir}`);
-      let r = spawnSync(uvCmd, ["venv", "--python", "3.12", targetVenv], {
+      let r = spawnSync(uvCmd, ["venv", "--clear", "--python", "3.12", targetVenv], {
         stdio: ["ignore", process.stderr, process.stderr],
         env,
       });
       if (r.status !== 0) {
-        r = spawnSync(uvCmd, ["venv", targetVenv], {
+        r = spawnSync(uvCmd, ["venv", "--clear", targetVenv], {
           stdio: ["ignore", process.stderr, process.stderr],
           env,
         });
@@ -158,7 +219,8 @@ function bootstrapVenv(pluginRoot, dataDir) {
       if (r.status !== 0) {
         throw new Error(`uv venv failed with exit code ${r.status}`);
       }
-      const install = spawnSync(uvCmd, ["pip", "install", "--python", py, "-e", serverDir], {
+      // Non-editable install avoids writing .egg-info into potentially read-only ${PLUGIN_ROOT}
+      const install = spawnSync(uvCmd, ["pip", "install", "--python", py, serverDir], {
         stdio: ["ignore", process.stderr, process.stderr],
         env,
       });
@@ -171,14 +233,14 @@ function bootstrapVenv(pluginRoot, dataDir) {
         throw new Error("Neither `uv` nor `python3` was found on PATH.");
       }
       log(`Using ${sysPy} -m venv (uv not found)`);
-      const v = spawnSync(sysPy, ["-m", "venv", targetVenv], {
+      const v = spawnSync(sysPy, ["-m", "venv", "--clear", targetVenv], {
         stdio: ["ignore", process.stderr, process.stderr],
         env,
       });
       if (v.status !== 0) {
         throw new Error(`python3 -m venv failed with exit code ${v.status}`);
       }
-      const pip = spawnSync(py, ["-m", "pip", "install", "-e", serverDir], {
+      const pip = spawnSync(py, ["-m", "pip", "install", serverDir], {
         stdio: ["ignore", process.stderr, process.stderr],
         env,
       });
@@ -202,9 +264,11 @@ function resolvePython(pluginRoot, dataDir) {
     return process.env.AGY_3D_PYTHON;
   }
 
-  // 2. Data-dir venv (if already synced to pyproject hash)
-  const pyproject = path.join(pluginRoot, "server", "pyproject.toml");
-  const expectedHash = fs.existsSync(pyproject) ? sha256File(pyproject) : "";
+  // 2. Data-dir venv (if already synced to server package hash)
+  const serverDir = path.join(pluginRoot, "server");
+  const expectedHash = fs.existsSync(path.join(serverDir, "pyproject.toml"))
+    ? computeServerHash(serverDir)
+    : "";
   const dataVenv = path.join(dataDir, "venv");
   const dataPy = venvPython(dataVenv);
   const dataStamp = path.join(dataVenv, ".pyproject.sha256");
@@ -218,7 +282,7 @@ function resolvePython(pluginRoot, dataDir) {
   }
 
   // 3. Repo/plugin-local server/.venv
-  const localPy = venvPython(path.join(pluginRoot, "server", ".venv"));
+  const localPy = venvPython(path.join(serverDir, ".venv"));
   if (isRunnablePython(localPy)) {
     return localPy;
   }

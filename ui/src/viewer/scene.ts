@@ -479,8 +479,21 @@ export class CadScene {
   setOverhangHighlight(enabled: boolean): void {
     this.overhangEnabled = enabled;
     for (const entry of this.partEntries.values()) {
+      if (enabled) this.rebuildOverhangForEntry(entry);
       entry.overhangMesh.visible = enabled;
     }
+  }
+
+  private rebuildOverhangForEntry(entry: PartObjectEntry): void {
+    const m = entry.data.mesh;
+    if (!m?.positions?.length || !m?.indices?.length) return;
+    entry.overhangMesh.geometry.dispose();
+    entry.overhangMesh.geometry = buildOverhangOverlayGeometry(
+      m.positions,
+      m.indices,
+      entry.group.quaternion,
+      entry.group.position,
+    );
   }
 
   setClippingPlanes(planes: THREE.Plane[]): void {
@@ -500,12 +513,38 @@ export class CadScene {
     for (const entry of this.partEntries.values()) {
       entry.group.position.copy(entry.basePos);
       entry.group.quaternion.copy(entry.baseQuat);
+      if (this.overhangEnabled) this.rebuildOverhangForEntry(entry);
     }
   }
 
   setPrintBedOverlay(layout: PrintBedLayout | null, show: boolean): void {
     this.bedLayout = layout;
     this.showBedOverlay = show;
+    if (show && layout?.placements?.length) {
+      const byId = new Map(layout.placements.map((p) => [p.partId, p]));
+      for (const [pid, entry] of this.partEntries) {
+        const pl = byId.get(pid);
+        if (pl) {
+          const [rx, ry, rz] = pl.rotationDeg ?? [0, 0, 0];
+          const [px, py, pz] = pl.position ?? [0, 0, 0];
+          // Matches bed_packer.py / exporters.py rotation matrix R = Rz @ Ry @ Rx
+          const euler = new THREE.Euler(
+            THREE.MathUtils.degToRad(rx),
+            THREE.MathUtils.degToRad(ry),
+            THREE.MathUtils.degToRad(rz),
+            "ZYX",
+          );
+          entry.group.quaternion.setFromEuler(euler);
+          entry.group.position.set(px, py, pz);
+        } else {
+          entry.group.position.copy(entry.basePos);
+          entry.group.quaternion.copy(entry.baseQuat);
+        }
+        if (this.overhangEnabled) this.rebuildOverhangForEntry(entry);
+      }
+    } else if (!show) {
+      this.resetPartTransforms();
+    }
     this.rebuildBedOverlay();
   }
 
@@ -871,11 +910,33 @@ export class CadScene {
 }
 
 /**
- * Extracts downward-facing triangles exceeding 45 deg overhang (nz < -cos(45°)).
+ * Extracts downward-facing triangles exceeding 45 deg overhang (nz < -cos(45°))
+ * evaluated in the part's current orientation relative to its own minZ resting plane.
  */
-function buildOverhangOverlayGeometry(positions: number[], indices: number[]): THREE.BufferGeometry {
+function buildOverhangOverlayGeometry(
+  positions: number[],
+  indices: number[],
+  quat?: THREE.Quaternion,
+  offset?: THREE.Vector3,
+): THREE.BufferGeometry {
   const threshold = -Math.cos(THREE.MathUtils.degToRad(45));
   const outPos: number[] = [];
+  const aVec = new THREE.Vector3();
+  const bVec = new THREE.Vector3();
+  const cVec = new THREE.Vector3();
+  const uVec = new THREE.Vector3();
+  const vVec = new THREE.Vector3();
+  const nVec = new THREE.Vector3();
+  const rot = quat ?? new THREE.Quaternion();
+  const off = offset ?? new THREE.Vector3();
+
+  let minZ = Infinity;
+  for (let i = 0; i + 2 < positions.length; i += 3) {
+    aVec.set(positions[i], positions[i + 1], positions[i + 2]).applyQuaternion(rot).add(off);
+    if (aVec.z < minZ) minZ = aVec.z;
+  }
+  if (!Number.isFinite(minZ)) minZ = 0;
+
   for (let i = 0; i + 2 < indices.length; i += 3) {
     const a = indices[i] * 3;
     const b = indices[i + 1] * 3;
@@ -884,16 +945,20 @@ function buildOverhangOverlayGeometry(positions: number[], indices: number[]): T
     const bx = positions[b], by = positions[b + 1], bz = positions[b + 2];
     const cx = positions[c], cy = positions[c + 1], cz = positions[c + 2];
 
-    const ux = bx - ax, uy = by - ay, uz = bz - az;
-    const vx = cx - ax, vy = cy - ay, vz = cz - az;
-    const nx = uy * vz - uz * vy;
-    const ny = uz * vx - ux * vz;
-    const nz = ux * vy - uy * vx;
-    const len = Math.hypot(nx, ny, nz);
+    aVec.set(ax, ay, az).applyQuaternion(rot).add(off);
+    bVec.set(bx, by, bz).applyQuaternion(rot).add(off);
+    cVec.set(cx, cy, cz).applyQuaternion(rot).add(off);
+
+    uVec.subVectors(bVec, aVec);
+    vVec.subVectors(cVec, aVec);
+    nVec.crossVectors(uVec, vVec);
+    const len = nVec.length();
     if (len < 1e-8) continue;
-    // Ignore triangles flat on the build plate (z ~ 0)
-    const avgZ = (az + bz + cz) / 3;
-    if (avgZ > 0.25 && nz / len < threshold) {
+
+    // Ignore triangles resting flat on this part's bottom plane (within 0.25 mm of minZ)
+    const avgZ = (aVec.z + bVec.z + cVec.z) / 3;
+    if (avgZ > minZ + 0.25 && nVec.z / len < threshold) {
+      // Store local coordinates because overhangMesh sits inside entry.group
       outPos.push(ax, ay, az, bx, by, bz, cx, cy, cz);
     }
   }

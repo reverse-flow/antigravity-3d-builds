@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import type { ActiveTool, PinRecord } from "../types";
 import type { CadScene } from "./scene";
-import { fmtNum } from "../utils/dom";
+import { esc, fmtNum } from "../utils/dom";
 
 export interface ToolsCallbacks {
   onSavePin: (pin: PinRecord) => Promise<void> | void;
@@ -478,7 +478,7 @@ export class CadTools {
     const canSend = this.callbacks.canSendMessage();
     el.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center;">
-        <span class="badge badge-warn">${ctx.lasso ? "Region Edit" : "Pin Edit"}${ctx.partId ? ` · ${ctx.partId}` : ""}</span>
+        <span class="badge badge-warn">${ctx.lasso ? "Region Edit" : "Pin Edit"}${ctx.partId ? ` · ${esc(ctx.partId)}` : ""}</span>
         <button class="icon-btn" id="pin-cancel-x" style="height:20px;min-width:20px;padding:0;">✕</button>
       </div>
       ${ctx.snapshotDataUrl ? `<img src="${ctx.snapshotDataUrl}" alt="Annotated viewport" />` : ""}

@@ -17,6 +17,7 @@ export interface BuildPanelCallbacks {
 
 export class BuildPanel {
   private callbacks: BuildPanelCallbacks;
+  private lastProjectId = "";
   private printerId = "bambu_a1";
   private autoOrient = true;
   private gapMm = 6;
@@ -35,7 +36,10 @@ export class BuildPanel {
     }
 
     const bed = project.printBed ?? null;
-    if (bed?.printerId) this.printerId = bed.printerId;
+    if (this.lastProjectId !== project.id) {
+      this.lastProjectId = project.id;
+      if (bed?.printerId) this.printerId = bed.printerId;
+    }
     const plan = project.buildPlan ?? null;
     const drawing = project.drawing ?? null;
     const showBed = this.callbacks.isBedOverlayVisible();
@@ -193,10 +197,18 @@ export class BuildPanel {
                     <thead><tr><th>Part</th><th>Size</th><th>Qty</th></tr></thead>
                     <tbody>
                       ${plan.cutList
-                        .map(
-                          (row) =>
-                            `<tr><td>${esc(row.part ?? row.name ?? "")}</td><td class="mono">${esc(row.size ?? row.dimensions ?? "")}</td><td class="mono">${esc(row.qty ?? row.quantity ?? 1)}</td></tr>`,
-                        )
+                        .map((row) => {
+                          const partLabel = row.part ?? row.name ?? row.partId ?? "";
+                          const sizeLabel =
+                            row.size ??
+                            row.dimensions ??
+                            (Array.isArray(row.sizeMm)
+                              ? `${row.sizeMm.map((n) => fmtNum(Number(n), 1)).join("×")} mm`
+                              : row.widthMm !== undefined
+                                ? `${fmtNum(Number(row.widthMm), 1)}×${fmtNum(Number(row.depthMm ?? 0), 1)}×${fmtNum(Number(row.thicknessMm ?? 0), 1)} mm`
+                                : "");
+                          return `<tr><td>${esc(partLabel)}</td><td class="mono">${esc(sizeLabel)}</td><td class="mono">${esc(row.qty ?? row.quantity ?? 1)}</td></tr>`;
+                        })
                         .join("")}
                     </tbody>
                   </table>

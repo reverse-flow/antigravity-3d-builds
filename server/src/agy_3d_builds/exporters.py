@@ -83,49 +83,53 @@ def _safe_filename(name: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _silence_occt_stdout() -> Any:
-    """Context manager redirecting C-level stdout (fd 1) to devnull during OCCT STEP writes.
+_OCCT_MESSENGER_LOCK = __import__("threading").Lock()
 
-    Flushes C stdio buffers via libc ``fflush(None)`` and silences OCCT's messenger so
-    OpenCascade transfer statistics banners never corrupt MCP stdio JSON-RPC.
+
+def silence_occt_messenger() -> Any:
+    """Thread-safe context manager silencing OCCT's default messenger without altering fd 1.
+
+    Temporarily raises printer trace level and detaches registered printers on
+    ``Message.DefaultMessenger_s()`` under a module lock so STEP transfer/read banners
+    never leak onto stdout/stderr or hijack concurrent threads' file descriptors.
     """
     import contextlib
-    import ctypes
-    import os
-    import sys
-
-    def _c_flush() -> None:
-        try:
-            sys.stdout.flush()
-        except Exception:
-            pass
-        try:
-            ctypes.CDLL(None).fflush(None)
-        except Exception:
-            pass
 
     @contextlib.contextmanager
     def _ctx() -> Any:
-        _c_flush()
-        try:
-            saved_fd = os.dup(1)
-            devnull_fd = os.open(os.devnull, os.O_WRONLY)
-            os.dup2(devnull_fd, 1)
-            os.close(devnull_fd)
-        except OSError:
-            yield
-            return
-        try:
-            yield
-        finally:
-            _c_flush()
+        with _OCCT_MESSENGER_LOCK:
+            messenger = None
+            saved: list[tuple[Any, Any]] = []
             try:
-                os.dup2(saved_fd, 1)
-                os.close(saved_fd)
-            except OSError:
-                pass
+                from OCP.Message import Message, Message_Gravity
+
+                messenger = Message.DefaultMessenger_s()
+                printers = messenger.Printers()
+                for i in range(1, printers.Length() + 1):
+                    printer = printers.Value(i)
+                    saved.append((printer, printer.GetTraceLevel()))
+                for printer, _ in saved:
+                    printer.SetTraceLevel(Message_Gravity.Message_Fail)
+                    messenger.RemovePrinter(printer)
+            except Exception:
+                saved = []
+            try:
+                yield
+            finally:
+                if messenger is not None and saved:
+                    for printer, level in saved:
+                        try:
+                            printer.SetTraceLevel(level)
+                            messenger.AddPrinter(printer)
+                        except Exception:
+                            pass
 
     return _ctx()
+
+
+def _silence_occt_stdout() -> Any:
+    """Backwards-compatible alias for :func:`silence_occt_messenger`."""
+    return silence_occt_messenger()
 
 
 def export_step(shapes: list[tuple[str, Any]], out_path: Path) -> Path:
@@ -948,14 +952,17 @@ def generate_drawing(
 
 
 def _write_template_svg(view: dict[str, Any], part_name: str, out_path: Path) -> Path:
+    from xml.sax.saxutils import escape as xml_escape
+
     margin = 12.0
     w = max(view["width"], 10.0) + 2 * margin
     h = max(view["height"], 10.0) + 2 * margin + 12.0
+    safe_label = xml_escape(str(part_name), {'"': "&quot;", "'": "&apos;"})
 
     svg_lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{w:.2f}mm" height="{h:.2f}mm" viewBox="0 0 {w:.2f} {h:.2f}">',
-        f'  <title>{part_name} 1:1 Template</title>',
+        f'  <title>{safe_label} 1:1 Template</title>',
         f'  <g fill="none" stroke-linecap="round" stroke-linejoin="round">',
     ]
     # Flip Y for SVG top-down coords so template matches physical part orientation.
@@ -977,7 +984,7 @@ def _write_template_svg(view: dict[str, Any], part_name: str, out_path: Path) ->
     svg_lines.append(
         f'    <text x="{margin + bar_len + 2.5:.2f}" y="{bar_y + 1.2:.2f}" '
         f'font-family="sans-serif" font-size="3.2" fill="#0F172A" stroke="none">'
-        f'{part_name} — Scale Check: {bar_len:.0f} mm (print at 100%)</text>'
+        f'{safe_label} — Scale Check: {bar_len:.0f} mm (print at 100%)</text>'
     )
     svg_lines.append("  </g>")
     svg_lines.append("</svg>")
@@ -1026,8 +1033,8 @@ def _write_tiled_template_pdf(
             clip.rect(margin * rl_mm, (margin + 10.0) * rl_mm, tile_w * rl_mm, tile_h * rl_mm)
             c.clipPath(clip, stroke=0, fill=0)
 
-            tx = margin - ox_part + 4.0
-            ty = margin + 10.0 - oy_part + 4.0
+            tx = margin - ox_part
+            ty = margin + 10.0 - oy_part
 
             c.setStrokeColor(rl_colors.HexColor("#64748B"))
             c.setLineWidth(0.5)

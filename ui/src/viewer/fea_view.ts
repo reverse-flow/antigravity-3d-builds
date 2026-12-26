@@ -34,12 +34,17 @@ export class FeaViewer {
   private visible = false;
   private deformScale = 5;
   private pulsePhase = 0;
+  private onVisibilityChange?: (visible: boolean) => void;
 
   constructor(cadScene: CadScene, legendHost: HTMLElement) {
     this.cadScene = cadScene;
     this.legendHost = legendHost;
     this.cadScene.overlayGroup.add(this.group);
     this.cadScene.onFrame((dt) => this.update(dt));
+  }
+
+  setOnVisibilityChange(cb: (visible: boolean) => void): void {
+    this.onVisibilityChange = cb;
   }
 
   getDeformScale(): number {
@@ -59,7 +64,10 @@ export class FeaViewer {
     }
 
     const { positions, normals, indices, vonMisesMPa } = fea.mesh;
-    const peak = Math.max(fea.peakVonMisesMPa || 0, ...vonMisesMPa, 1e-6);
+    let peak = Math.max(fea.peakVonMisesMPa || 0, 1e-6);
+    for (let i = 0; i < vonMisesMPa.length; i++) {
+      if (vonMisesMPa[i] > peak) peak = vonMisesMPa[i];
+    }
 
     const geo = new THREE.BufferGeometry();
     geo.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
@@ -116,10 +124,13 @@ export class FeaViewer {
   }
 
   setVisible(visible: boolean): void {
-    this.visible = visible && Boolean(this.currentFea && this.mesh);
+    const next = visible && Boolean(this.currentFea && this.mesh);
+    const changed = next !== this.visible;
+    this.visible = next;
     this.group.visible = this.visible;
     this.cadScene.setAssemblyVisible(!this.visible);
     this.renderLegend();
+    if (changed) this.onVisibilityChange?.(this.visible);
   }
 
   private applyDeformation(): void {

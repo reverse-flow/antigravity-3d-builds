@@ -104,7 +104,8 @@ def _effective_material_props(
     yld = float(mat["yield"])
     rho = float(mat["density"])
 
-    if not mat.get("is_fdm", False) and infill >= 99.5 and norm_dir == "xy":
+    is_fdm = bool(mat.get("is_fdm", False))
+    if not is_fdm and infill >= 99.5:
         return E, nu, yld, rho, norm_dir
 
     f = infill / 100.0
@@ -112,8 +113,8 @@ def _effective_material_props(
     infill_Y = 0.30 + 0.70 * (f ** 0.90)
     infill_rho = 0.25 + 0.75 * f
 
-    dir_E = 0.85 if norm_dir == "z" else 1.0
-    dir_Y = 0.58 if norm_dir == "z" else 1.0
+    dir_E = 0.85 if (is_fdm and norm_dir == "z") else 1.0
+    dir_Y = 0.58 if (is_fdm and norm_dir == "z") else 1.0
 
     # Clamp Poisson ratio slightly below 0.5 for numerical stability in linear elasticity.
     nu_safe = min(max(nu, 0.05), 0.485)
@@ -703,11 +704,137 @@ def _solve_with_skfem(
 # ---------------------------------------------------------------------------
 
 
+def _select_cad_face_refs(
+    faces: list[dict[str, Any]],
+    spec: dict[str, Any],
+    bmin: np.ndarray,
+    bmax: np.ndarray,
+) -> list[str]:
+    """Map our selector/bbox/point BC spec to `cad step solve` face reference strings."""
+    if spec.get("faces") and isinstance(spec["faces"], list):
+        return [str(f) for f in spec["faces"] if f]
+    if not faces:
+        return []
+
+    dims = np.maximum(bmax - bmin, 1e-3)
+    tol = max(float(np.min(dims)) * 0.08, 0.5)
+    sel = str(spec.get("selector") or "").strip().lower()
+    matched: list[str] = []
+
+    if sel in ("min_x", "max_x", "min_y", "max_y", "min_z", "max_z"):
+        axis_idx = {"x": 0, "y": 1, "z": 2}[sel[-1]]
+        is_min = sel.startswith("min")
+        target = float(bmin[axis_idx] if is_min else bmax[axis_idx])
+        desired_n = -1.0 if is_min else 1.0
+        for f in faces:
+            c = f.get("center_mm") or [0.0, 0.0, 0.0]
+            n = f.get("normal")
+            on_plane = abs(float(c[axis_idx]) - target) <= tol
+            aligned = (n is None) or (float(n[axis_idx]) * desired_n > 0.5)
+            if on_plane and aligned:
+                matched.append(str(f["ref"]))
+        if not matched:
+            best = (min if is_min else max)(faces, key=lambda f: float((f.get("center_mm") or [0, 0, 0])[axis_idx]))
+            matched.append(str(best["ref"]))
+        return matched
+
+    if "bbox" in spec and isinstance(spec["bbox"], (list, tuple)) and len(spec["bbox"]) == 6:
+        x0, y0, z0, x1, y1, z1 = [float(v) for v in spec["bbox"]]
+        for f in faces:
+            c = f.get("center_mm") or [0.0, 0.0, 0.0]
+            if (
+                x0 - tol <= float(c[0]) <= x1 + tol
+                and y0 - tol <= float(c[1]) <= y1 + tol
+                and z0 - tol <= float(c[2]) <= z1 + tol
+            ):
+                matched.append(str(f["ref"]))
+        if matched:
+            return matched
+
+    if "point" in spec and isinstance(spec["point"], (list, tuple)) and len(spec["point"]) == 3:
+        pt = np.asarray(spec["point"], dtype=float)
+        rad = max(float(spec.get("radius", max(tol, 3.0))), 0.5)
+        for f in faces:
+            c = np.asarray(f.get("center_mm") or [0.0, 0.0, 0.0], dtype=float)
+            if float(np.linalg.norm(c - pt)) <= rad + tol:
+                matched.append(str(f["ref"]))
+        if matched:
+            return matched
+        best = min(
+            faces,
+            key=lambda f: float(np.linalg.norm(np.asarray(f.get("center_mm") or [0.0, 0.0, 0.0], dtype=float) - pt)),
+        )
+        return [str(best["ref"])]
+
+    return [str(faces[0]["ref"])]
+
+
+def _build_cad_study_dict(
+    mat_name: str,
+    E_eff: float,
+    nu: float,
+    yield_eff: float,
+    rho_eff_g_cm3: float,
+    faces: list[dict[str, Any]],
+    fixed_faces: list[dict[str, Any]],
+    loads: list[dict[str, Any]],
+    bmin: np.ndarray,
+    bmax: np.ndarray,
+) -> dict[str, Any]:
+    """Build a schema-valid study dict accepted by `cad._internal.fea.study.parse_study`."""
+    cad_fixtures: list[dict[str, Any]] = []
+    for fx in fixed_faces:
+        refs = _select_cad_face_refs(faces, fx, bmin, bmax)
+        if refs:
+            ftype = str(fx.get("type") or "fixed").strip().lower()
+            if ftype not in ("fixed", "roller"):
+                ftype = "fixed"
+            cad_fixtures.append({"faces": refs, "type": ftype})
+    if not cad_fixtures and faces:
+        refs = _select_cad_face_refs(faces, {"selector": "min_x"}, bmin, bmax)
+        cad_fixtures.append({"faces": refs, "type": "fixed"})
+
+    cad_loads: list[dict[str, Any]] = []
+    for ld in loads:
+        ltype = str(ld.get("type") or "force").strip().lower()
+        if ltype in ("gravity", "acceleration"):
+            vec_g = [float(v) for v in (ld.get("vector_g") or [0.0, 0.0, -1.0])]
+            cad_loads.append({"type": ltype, "vector_g": vec_g})
+        elif ltype == "pressure":
+            refs = _select_cad_face_refs(faces, ld, bmin, bmax)
+            if refs:
+                cad_loads.append(
+                    {
+                        "faces": refs,
+                        "type": "pressure",
+                        "pressure_MPa": float(ld.get("pressure_MPa", 0.1)),
+                    }
+                )
+        else:
+            refs = _select_cad_face_refs(faces, ld, bmin, bmax)
+            if refs:
+                vec = [float(v) for v in (ld.get("vector_N") or [0.0, 0.0, -50.0])]
+                cad_loads.append({"faces": refs, "type": "force", "vector_N": vec})
+
+    return {
+        "material": {
+            "name": str(mat_name),
+            "E_MPa": float(E_eff),
+            "nu": float(nu),
+            "yield_MPa": float(yield_eff),
+            "density_t_per_mm3": float(rho_eff_g_cm3) * 1e-9,
+        },
+        "fixtures": cad_fixtures,
+        "loads": cad_loads,
+    }
+
+
 def _run_cad_step_solve(
     step_path: Path,
     mat: dict[str, Any],
     E_eff: float,
     nu: float,
+    yield_eff: float,
     rho_eff: float,
     fixed_faces: list[dict[str, Any]],
     loads: list[dict[str, Any]],
@@ -717,26 +844,48 @@ def _run_cad_step_solve(
 
     cad_bin = shutil.which("cad")
     if not cad_bin:
-        # Check sibling virtualenv binary.
         candidate = Path(os.sys.executable).parent / "cad"
         if candidate.exists():
             cad_bin = str(candidate)
     if not cad_bin:
         raise RuntimeError("cad CLI not found on PATH.")
 
-    study = {
-        "material": {
-            "name": mat["name"],
-            "youngs_modulus_mpa": E_eff,
-            "poissons_ratio": nu,
-            "density_kg_m3": rho_eff * 1000.0,
-            "yield_strength_mpa": mat["yield"],
-        },
-        "fixed": fixed_faces,
-        "loads": loads,
-    }
     env = dict(os.environ)
     env["DO_NOT_TRACK"] = "1"
+
+    # Step 1: Run setup mode (no --study) to discover exact face refs, centers, and normals.
+    setup_proc = subprocess.run(
+        [cad_bin, "step", "solve", str(step_path), "--json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    if setup_proc.returncode != 0:
+        raise RuntimeError(f"cad step solve setup failed ({setup_proc.returncode}): {setup_proc.stderr or setup_proc.stdout}")
+    setup_lines = [ln for ln in setup_proc.stdout.splitlines() if ln.strip()]
+    setup_data = json.loads(setup_lines[-1]) if setup_lines else {}
+    faces = list(setup_data.get("faces") or [])
+    if not faces:
+        raise RuntimeError("cad step solve setup returned no selectable faces.")
+
+    centers = np.asarray([f.get("center_mm") or [0.0, 0.0, 0.0] for f in faces], dtype=float)
+    bmin_est = np.min(centers, axis=0)
+    bmax_est = np.max(centers, axis=0)
+
+    study = _build_cad_study_dict(
+        mat_name=mat["name"],
+        E_eff=E_eff,
+        nu=nu,
+        yield_eff=yield_eff,
+        rho_eff_g_cm3=rho_eff,
+        faces=faces,
+        fixed_faces=fixed_faces,
+        loads=loads,
+        bmin=bmin_est,
+        bmax=bmax_est,
+    )
 
     with tempfile.TemporaryDirectory() as td:
         out_dir = Path(td) / "out"
@@ -755,16 +904,30 @@ def _run_cad_step_solve(
 
         res_json = out_dir / "result.json"
         res_vtu = out_dir / "result.vtu"
-        summary = json.loads(res_json.read_text(encoding="utf-8")) if res_json.exists() else json.loads(proc.stdout.strip().splitlines()[-1])
+        if res_json.exists():
+            summary = json.loads(res_json.read_text(encoding="utf-8"))
+        else:
+            out_lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+            summary = json.loads(out_lines[-1]) if out_lines else {}
+        meas = summary.get("measurements") if isinstance(summary.get("measurements"), dict) else summary
 
         pos: list[float] = []
         normals: list[float] = []
         indices: list[int] = []
         vm_list: list[float] = []
         disp_list: list[float] = []
-        peak_vm = float(summary.get("max_von_mises_mpa") or summary.get("peakVonMisesMPa") or 0.0)
-        max_disp = float(summary.get("max_displacement_mm") or summary.get("maxDeflectionMm") or 0.0)
-        peak_loc = summary.get("peak_location") or [0.0, 0.0, 0.0]
+        peak_vm = float(
+            meas.get("max_von_mises_MPa")
+            or meas.get("max_von_mises_mpa")
+            or meas.get("peakVonMisesMPa")
+            or 0.0
+        )
+        max_disp = float(
+            meas.get("max_displacement_mm")
+            or meas.get("maxDeflectionMm")
+            or 0.0
+        )
+        peak_loc = meas.get("max_von_mises_at_mm") or meas.get("peak_location") or [0.0, 0.0, 0.0]
 
         if res_vtu.exists():
             m = meshio.read(str(res_vtu))
@@ -790,8 +953,8 @@ def _run_cad_step_solve(
                     if d_arr.size:
                         max_disp = max(max_disp, float(np.max(np.linalg.norm(d_arr, axis=1))))
 
-        bmin = np.min(np.asarray(pos).reshape(-1, 3), axis=0) if pos else np.zeros(3)
-        bmax = np.max(np.asarray(pos).reshape(-1, 3), axis=0) if pos else np.ones(3)
+        bmin = np.min(np.asarray(pos).reshape(-1, 3), axis=0) if pos else bmin_est
+        bmax = np.max(np.asarray(pos).reshape(-1, 3), axis=0) if pos else bmax_est
         return {
             "backend": "cad",
             "bmin": bmin,
@@ -840,12 +1003,12 @@ def run_stress_test(
     raw: dict[str, Any]
 
     if req_backend == "cad":
-        raw = _run_cad_step_solve(step_path, mat, E_eff, nu, rho_eff, eff_fixed, eff_loads)
+        raw = _run_cad_step_solve(step_path, mat, E_eff, nu, yield_eff, rho_eff, eff_fixed, eff_loads)
     elif req_backend == "calculix":
         if not shutil.which("ccx"):
             raise RuntimeError("CalculiX ('ccx') is not installed on PATH.")
         # If CalculiX is explicitly requested and installed, delegate via cad step solve which writes/runs ccx.inp.
-        raw = _run_cad_step_solve(step_path, mat, E_eff, nu, rho_eff, eff_fixed, eff_loads)
+        raw = _run_cad_step_solve(step_path, mat, E_eff, nu, yield_eff, rho_eff, eff_fixed, eff_loads)
         raw["backend"] = "calculix"
     elif req_backend == "scikit-fem":
         raw = _solve_with_skfem(step_path, E_eff, nu, rho_eff, eff_fixed, eff_loads)

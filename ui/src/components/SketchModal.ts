@@ -235,7 +235,10 @@ export class SketchModal {
       }
 
       if (this.tool === "polyline") {
-        this.draftPts.push(pt);
+        const last = this.draftPts[this.draftPts.length - 1];
+        if (!last || Math.hypot(pt[0] - last[0], pt[1] - last[1]) > 1e-3) {
+          this.draftPts.push(pt);
+        }
         this.renderSvg();
         return;
       }
@@ -425,10 +428,47 @@ export class SketchModal {
   }
 
   private buildExportSvg(): string {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    const expand = (x: number, y: number) => {
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    };
+    for (const s of this.shapes) {
+      if (s.type === "rect") {
+        const x = s.x ?? 0;
+        const y = s.y ?? 0;
+        expand(x, -(y + (s.height ?? 0)));
+        expand(x + (s.width ?? 0), -y);
+      } else if (s.type === "circle" || s.type === "arc") {
+        const cx = s.cx ?? 0;
+        const cy = -(s.cy ?? 0);
+        const r = s.r ?? 5;
+        expand(cx - r, cy - r);
+        expand(cx + r, cy + r);
+      } else if (s.points?.length) {
+        for (const [x, y] of s.points) expand(x, -y);
+      }
+    }
+    if (!Number.isFinite(minX)) {
+      minX = -50;
+      minY = -50;
+      maxX = 50;
+      maxY = 50;
+    }
+    const pad = 12;
+    const vx = minX - pad;
+    const vy = minY - pad;
+    const vw = Math.max(20, maxX - minX + pad * 2);
+    const vh = Math.max(20, maxY - minY + pad * 2);
     const body = this.shapes
-      .map((s, idx) => renderShapeSvg(s, idx, "#111827", 0.35, 3))
+      .map((s, idx) => renderShapeSvg(s, idx, "#111827", 0.35, 3, "#111827"))
       .join("\n  ");
-    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="-100 -100 200 200" width="200mm" height="200mm">\n  ${body}\n</svg>\n`;
+    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${vx.toFixed(2)} ${vy.toFixed(2)} ${vw.toFixed(2)} ${vh.toFixed(2)}" width="${vw.toFixed(2)}mm" height="${vh.toFixed(2)}mm">\n  ${body}\n</svg>\n`;
   }
 }
 
@@ -438,6 +478,7 @@ function renderShapeSvg(
   stroke: string,
   sw: number,
   fontSz: number,
+  labelFill = "var(--foreground)",
 ): string {
   const attr = idx >= 0 ? `data-shape-idx="${idx}" style="cursor:pointer;"` : "";
   if (s.type === "rect") {
@@ -445,13 +486,13 @@ function renderShapeSvg(
     const y = s.y ?? 0;
     const w = s.width ?? 0;
     const h = s.height ?? 0;
-    return `<g ${attr}><rect x="${x}" y="${-(y + h)}" width="${w}" height="${h}" fill="rgba(56,189,248,0.14)" stroke="${stroke}" stroke-width="${sw}" /><text x="${x + w / 2}" y="${-(y + h) - fontSz * 0.35}" fill="var(--foreground)" font-size="${fontSz}" text-anchor="middle" font-family="monospace">${w.toFixed(1)}×${h.toFixed(1)}</text></g>`;
+    return `<g ${attr}><rect x="${x}" y="${-(y + h)}" width="${w}" height="${h}" fill="rgba(56,189,248,0.14)" stroke="${stroke}" stroke-width="${sw}" /><text x="${x + w / 2}" y="${-(y + h) - fontSz * 0.35}" fill="${labelFill}" font-size="${fontSz}" text-anchor="middle" font-family="monospace">${w.toFixed(1)}×${h.toFixed(1)}</text></g>`;
   }
   if (s.type === "circle") {
     const cx = s.cx ?? 0;
     const cy = s.cy ?? 0;
     const r = s.r ?? 5;
-    return `<g ${attr}><circle cx="${cx}" cy="${-cy}" r="${r}" fill="rgba(56,189,248,0.14)" stroke="${stroke}" stroke-width="${sw}" /><text x="${cx}" y="${-cy - r - fontSz * 0.35}" fill="var(--foreground)" font-size="${fontSz}" text-anchor="middle" font-family="monospace">Ø${(r * 2).toFixed(1)}</text></g>`;
+    return `<g ${attr}><circle cx="${cx}" cy="${-cy}" r="${r}" fill="rgba(56,189,248,0.14)" stroke="${stroke}" stroke-width="${sw}" /><text x="${cx}" y="${-cy - r - fontSz * 0.35}" fill="${labelFill}" font-size="${fontSz}" text-anchor="middle" font-family="monospace">Ø${(r * 2).toFixed(1)}</text></g>`;
   }
   if ((s.type === "line" || s.type === "polyline") && s.points?.length) {
     const d = s.points.map(([x, y], i) => `${i === 0 ? "M" : "L"}${x} ${-y}`).join(" ") + (s.closed ? " Z" : "");
@@ -461,14 +502,21 @@ function renderShapeSvg(
     const cx = s.cx ?? 0;
     const cy = s.cy ?? 0;
     const r = s.r ?? 10;
-    const a0 = ((s.startAngle ?? 0) * Math.PI) / 180;
-    const a1 = ((s.endAngle ?? 90) * Math.PI) / 180;
+    const a0Deg = s.startAngle ?? 0;
+    const a1Deg = s.endAngle ?? 90;
+    const a0 = (a0Deg * Math.PI) / 180;
+    const a1 = (a1Deg * Math.PI) / 180;
     const x0 = cx + r * Math.cos(a0);
     const y0 = -(cy + r * Math.sin(a0));
     const x1 = cx + r * Math.cos(a1);
     const y1 = -(cy + r * Math.sin(a1));
-    const sweep = a1 >= a0 ? 0 : 1;
-    const large = Math.abs(a1 - a0) > Math.PI ? 1 : 0;
+    // CAD Y-up is flipped in SVG Y-down: CCW in CAD corresponds to sweep-flag=0 in SVG.
+    const ccw = s.ccw ?? a1Deg >= a0Deg;
+    const spanDeg = ccw
+      ? (((a1Deg - a0Deg) % 360) + 360) % 360
+      : (((a0Deg - a1Deg) % 360) + 360) % 360;
+    const sweep = ccw ? 0 : 1;
+    const large = spanDeg > 180 ? 1 : 0;
     return `<g ${attr}><path d="M ${x0} ${y0} A ${r} ${r} 0 ${large} ${sweep} ${x1} ${y1}" fill="none" stroke="${stroke}" stroke-width="${sw}" /></g>`;
   }
   return "";
@@ -478,7 +526,7 @@ function arcFromThreePoints(
   p1: [number, number],
   p2: [number, number],
   p3: [number, number],
-): { cx: number; cy: number; r: number; startAngle: number; endAngle: number } | null {
+): { cx: number; cy: number; r: number; startAngle: number; endAngle: number; ccw: boolean } | null {
   const [x1, y1] = p1;
   const [x2, y2] = p2;
   const [x3, y3] = p3;
@@ -495,9 +543,22 @@ function arcFromThreePoints(
       (x3 * x3 + y3 * y3) * (x2 - x1)) /
     d;
   const r = Math.hypot(x1 - ux, y1 - uy);
-  const startAngle = (Math.atan2(y1 - uy, x1 - ux) * 180) / Math.PI;
-  const endAngle = (Math.atan2(y3 - uy, x3 - ux) * 180) / Math.PI;
-  return { cx: Number(ux.toFixed(2)), cy: Number(uy.toFixed(2)), r: Number(r.toFixed(2)), startAngle, endAngle };
+  const norm = (deg: number) => ((deg % 360) + 360) % 360;
+  const startAngle = norm((Math.atan2(y1 - uy, x1 - ux) * 180) / Math.PI);
+  const midAngle = norm((Math.atan2(y2 - uy, x2 - ux) * 180) / Math.PI);
+  const endAngle = norm((Math.atan2(y3 - uy, x3 - ux) * 180) / Math.PI);
+  // Test whether sweeping CCW from startAngle reaches midAngle before endAngle.
+  const ccwMid = norm(midAngle - startAngle);
+  const ccwEnd = norm(endAngle - startAngle);
+  const ccw = ccwMid < ccwEnd;
+  return {
+    cx: Number(ux.toFixed(2)),
+    cy: Number(uy.toFixed(2)),
+    r: Number(r.toFixed(2)),
+    startAngle,
+    endAngle,
+    ccw,
+  };
 }
 
 function mkId(): string {

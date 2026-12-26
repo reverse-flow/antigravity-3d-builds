@@ -63,14 +63,12 @@ def read_json(path: Path, default: Any = None) -> Any:
 
 
 def _is_dir_writable(path: Path) -> bool:
-    try:
-        path.mkdir(parents=True, exist_ok=True)
-        probe = path / ".write_probe"
-        probe.write_text("ok", encoding="utf-8")
-        probe.unlink(missing_ok=True)
-        return True
-    except OSError:
-        return False
+    if path.exists():
+        return path.is_dir() and os.access(path, os.W_OK | os.X_OK)
+    parent = path.parent
+    while not parent.exists() and parent != parent.parent:
+        parent = parent.parent
+    return parent.is_dir() and os.access(parent, os.W_OK | os.X_OK)
 
 
 class ProjectStore:
@@ -100,11 +98,8 @@ class ProjectStore:
             self.root = ws_builds
             self.fallback_root = data_builds
         else:
-            data_builds.mkdir(parents=True, exist_ok=True)
             self.root = data_builds
             self.fallback_root = ws_builds
-
-        self.root.mkdir(parents=True, exist_ok=True)
 
     # ------------------------------------------------------------------
     # Path helpers

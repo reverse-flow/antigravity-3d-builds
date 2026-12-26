@@ -425,12 +425,12 @@ def pack_print_bed(
     # Sort largest footprint / longest side first for tighter MaxRects packing.
     items.sort(key=lambda it: (max(it["w"], it["d"]), it["w"] * it["d"]), reverse=True)
 
-    # Add edge margin so parts stay inside usable plate borders.
-    usable_x = max(bed_x - gap, 1.0)
-    usable_y = max(bed_y - gap, 1.0)
-    packer = _MaxRectsPacker(usable_x, usable_y)
+    # Pack against full bed dimensions so a single part <= bed_x / bed_y still fits.
+    packer = _MaxRectsPacker(bed_x, bed_y)
 
     placements: list[dict[str, Any]] = []
+    fitted_records: list[dict[str, Any]] = []
+    overflow_records: list[dict[str, Any]] = []
     fits = True
     overflow_x = 0.0
 
@@ -450,20 +450,56 @@ def pack_print_bed(
             warnings.append(
                 f"Part '{item['name']}' ({item['w']:.1f}×{item['d']:.1f}×{item['h']:.1f} mm) does not fit on {printer['name']} ({bed_x:.0f}×{bed_y:.0f}×{bed_z:.0f} mm)."
             )
-            # Place outside bed edge visibly without overlapping previously placed items.
-            rot_z = False
             px = bed_x / 2.0 + gap + overflow_x + item["w"] / 2.0
             py = 0.0
             overflow_x += item["w"] + gap
+            overflow_records.append(
+                {"item": item, "rot_z": False, "px": px, "py": py}
+            )
         else:
             rx, ry, rot_z = res
             eff_w = item["d"] if rot_z else item["w"]
             eff_d = item["w"] if rot_z else item["d"]
-            # Center packed rectangle in bed coordinates [-usable_x/2, +usable_x/2].
-            cx = rx + eff_w / 2.0 + used_gap / 2.0
-            cy = ry + eff_d / 2.0 + used_gap / 2.0
-            px = cx - bed_x / 2.0
-            py = cy - bed_y / 2.0
+            x0 = rx
+            y0 = ry
+            fitted_records.append(
+                {
+                    "item": item,
+                    "rot_z": rot_z,
+                    "x0": x0,
+                    "y0": y0,
+                    "x1": x0 + eff_w,
+                    "y1": y0 + eff_d,
+                    "eff_w": eff_w,
+                    "eff_d": eff_d,
+                }
+            )
+
+    # Center all fitted parts as a group symmetrically at (0, 0) on the print bed.
+    ordered_records: list[dict[str, Any]] = []
+    if fitted_records:
+        grp_min_x = min(r["x0"] for r in fitted_records)
+        grp_max_x = max(r["x1"] for r in fitted_records)
+        grp_min_y = min(r["y0"] for r in fitted_records)
+        grp_max_y = max(r["y1"] for r in fitted_records)
+        cx_grp = (grp_min_x + grp_max_x) * 0.5
+        cy_grp = (grp_min_y + grp_max_y) * 0.5
+        for r in fitted_records:
+            ordered_records.append(
+                {
+                    "item": r["item"],
+                    "rot_z": r["rot_z"],
+                    "px": (r["x0"] + r["eff_w"] * 0.5) - cx_grp,
+                    "py": (r["y0"] + r["eff_d"] * 0.5) - cy_grp,
+                }
+            )
+    ordered_records.extend(overflow_records)
+
+    for rec in ordered_records:
+        item = rec["item"]
+        rot_z = rec["rot_z"]
+        px = rec["px"]
+        py = rec["py"]
 
         R_total = _rotate_z(90.0) @ item["R_orient"] if rot_z else item["R_orient"]
         # Recompute rotated mesh bounds to guarantee z_min == 0.0 exactly.

@@ -14,10 +14,10 @@ SERVER_SRC = REPO_ROOT / "server" / "src"
 if str(SERVER_SRC) not in sys.path:
     sys.path.insert(0, str(SERVER_SRC))
 
+import os
+
 DEMO_HTML_PATH = Path(
-    "/home/antigravity/.gemini/jetski/brain/"
-    "v1/default/jetski_remote_agents_3p_devbox/"
-    "b3f485a2-efe5-44bc-8534-da972dbc99a4/demo_3d_studio.html"
+    os.environ.get("AGY_3D_DEMO_HTML") or (REPO_ROOT / "dist" / "studio.html")
 )
 
 

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
 import re
 import shutil
 import subprocess
+import sys
 import traceback
 from dataclasses import dataclass
 from pathlib import Path
@@ -174,7 +176,12 @@ def sketch_dict_to_face(sketch: dict[str, Any]) -> bd.Face | bd.Compound | None:
     plane = {"XY": bd.Plane.XY, "XZ": bd.Plane.XZ, "YZ": bd.Plane.YZ}.get(plane_name, bd.Plane.XY)
     unit_scale = 25.4 if str(sketch.get("unit") or "mm").lower() in ("in", "inch", "inches") else 1.0
 
+    def _to_world(x_mm: float, y_mm: float) -> tuple[float, float, float]:
+        pt = plane.from_local_coords((x_mm, y_mm, 0.0))
+        return (float(pt.X), float(pt.Y), float(pt.Z))
+
     faces: list[bd.Face] = []
+    open_edges: list[bd.Edge] = []
     with bd.BuildSketch(plane) as sk:
         for item in shapes:
             kind = str(item.get("type") or "").lower()
@@ -193,17 +200,64 @@ def sketch_dict_to_face(sketch: dict[str, Any]) -> bd.Face | bd.Compound | None:
                     bd.Circle(max(abs(r), 1e-3))
             elif kind in ("polygon", "polyline"):
                 raw_pts = item.get("points") or []
-                if len(raw_pts) >= 3:
-                    pts = [(float(p[0]) * unit_scale, float(p[1]) * unit_scale) for p in raw_pts]
+                pts = [(float(p[0]) * unit_scale, float(p[1]) * unit_scale) for p in raw_pts]
+                if item.get("closed", True) and len(pts) >= 3:
                     if pts[0] == pts[-1]:
                         pts = pts[:-1]
                     if len(pts) >= 3:
                         bd.Polygon(*pts, align=None)
+                elif len(pts) >= 2:
+                    for a, b in zip(pts, pts[1:]):
+                        if math.dist(a, b) > 1e-6:
+                            open_edges.append(bd.Edge.make_line(_to_world(*a), _to_world(*b)))
             elif kind == "line":
-                # Standalone open lines can't form a face directly; ignore unless closed polyline
-                continue
+                raw_pts = item.get("points") or []
+                if len(raw_pts) >= 2:
+                    a = (float(raw_pts[0][0]) * unit_scale, float(raw_pts[0][1]) * unit_scale)
+                    b = (float(raw_pts[1][0]) * unit_scale, float(raw_pts[1][1]) * unit_scale)
+                    if math.dist(a, b) > 1e-6:
+                        open_edges.append(bd.Edge.make_line(_to_world(*a), _to_world(*b)))
+            elif kind == "arc":
+                cx = float(item.get("cx", 0.0)) * unit_scale
+                cy = float(item.get("cy", 0.0)) * unit_scale
+                r = max(abs(float(item.get("r", item.get("radius", 5.0))) * unit_scale), 1e-3)
+                a0_deg = float(item.get("startAngle", 0.0))
+                a1_deg = float(item.get("endAngle", 90.0))
+                ccw = item.get("ccw")
+                if ccw is None:
+                    delta = a1_deg - a0_deg
+                elif ccw:
+                    delta = (a1_deg - a0_deg) % 360.0
+                    if delta < 1e-6:
+                        delta = 360.0
+                else:
+                    delta = -((a0_deg - a1_deg) % 360.0)
+                    if abs(delta) < 1e-6:
+                        delta = -360.0
+                if abs(delta) >= 359.9:
+                    with bd.Locations((cx, cy)):
+                        bd.Circle(r)
+                else:
+                    a0 = math.radians(a0_deg)
+                    am = math.radians(a0_deg + delta * 0.5)
+                    a1 = math.radians(a0_deg + delta)
+                    p0 = _to_world(cx + r * math.cos(a0), cy + r * math.sin(a0))
+                    pm = _to_world(cx + r * math.cos(am), cy + r * math.sin(am))
+                    p1 = _to_world(cx + r * math.cos(a1), cy + r * math.sin(a1))
+                    open_edges.append(bd.Edge.make_three_point_arc(p0, pm, p1))
     if sk.sketch and sk.sketch.faces():
         faces.extend(list(sk.sketch.faces()))
+    if open_edges:
+        try:
+            wires = bd.Wire.combine(open_edges, tol=1e-3)
+            for w in wires:
+                if w.is_closed:
+                    try:
+                        faces.append(bd.Face(w))
+                    except Exception:
+                        continue
+        except Exception:
+            pass
     if not faces:
         return None
     if len(faces) == 1:
@@ -399,6 +453,7 @@ def execute_model_code(
     parts_cache_dir: Path | None = None,
     mesh_tolerance: float | None = None,
     check_interference: bool = True,
+    project_dir: Path | None = None,
 ) -> BuildExecutionResult:
     """Execute a build123d / @cad.model Python script in-process and analyze resulting solids."""
     param_list = _normalize_param_list(params)
@@ -442,6 +497,7 @@ def execute_model_code(
         "build123d": bd,
         "cad": _CadShim(),
         "PARAMS": param_values,
+        "PROJECT_DIR": project_dir,
         "load_sketch": load_sketch,
         "PartSpec": PartSpec,
         "JointSpec": JointSpec,
@@ -451,7 +507,8 @@ def execute_model_code(
 
     try:
         compiled = compile(code, "<model.py>", "exec")
-        exec(compiled, ns)  # noqa: S102
+        with contextlib.redirect_stdout(sys.stderr):
+            exec(compiled, ns)  # noqa: S102
     except Exception as exc:
         tb = traceback.format_exc(limit=8)
         raise RuntimeError(f"Model script failed: {exc}\n{tb}") from exc
@@ -850,7 +907,10 @@ def analyze_parts(
             sp = parts_cache_dir / f"{pid}.step"
             lp = parts_cache_dir / f"{pid}.stl"
             try:
-                bd.export_step(shape, str(sp))
+                from .exporters import silence_occt_messenger
+
+                with silence_occt_messenger():
+                    bd.export_step(shape, str(sp))
                 step_path_str = str(sp)
             except Exception as exc:
                 warnings.append(f"STEP cache export failed for '{ps.name}': {exc}")

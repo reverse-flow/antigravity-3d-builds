@@ -133,7 +133,7 @@ class PhysicsBody(WireModel):
 
 class PhysicsJoint(WireModel):
     name: str
-    type: Literal["fixed", "revolute", "prismatic", "ball", "free"] = "fixed"
+    type: Literal["fixed", "revolute", "hinge", "prismatic", "slider", "gear", "ball", "free"] = "fixed"
     parent: str = "world"
     child: str
     anchor: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0])
@@ -141,6 +141,9 @@ class PhysicsJoint(WireModel):
     limits: list[float] | None = None
     damping: float = 0.1
     stiffness: float = 0.0
+    ratio: float | None = None
+    jointA: str | None = None
+    jointB: str | None = None
 
 
 class PhysicsState(WireModel):
@@ -300,7 +303,7 @@ class JointSpec(WireModel):
     """Kinematic joint declaration between two named parts."""
 
     name: str
-    type: Literal["fixed", "revolute", "prismatic", "ball", "free"] = "revolute"
+    type: Literal["fixed", "revolute", "hinge", "prismatic", "slider", "gear", "ball", "free"] = "revolute"
     parent: str = "world"
     child: str
     anchor: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0])
@@ -308,6 +311,9 @@ class JointSpec(WireModel):
     limits: list[float] | None = None
     damping: float = 0.1
     stiffness: float = 0.0
+    ratio: float | None = None
+    jointA: str | None = None
+    jointB: str | None = None
 
 
 class BuildOutput(WireModel):

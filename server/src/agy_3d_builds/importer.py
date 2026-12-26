@@ -21,7 +21,10 @@ SUPPORTED_EXTENSIONS = {".step", ".stp", ".stl", ".3mf", ".obj", ".dxf", ".svg"}
 
 
 def _import_step(path: Path, name: str) -> tuple[list[PartSpec], list[dict[str, Any]], dict[str, trimesh.Trimesh]]:
-    shape = bd.import_step(str(path))
+    from .exporters import silence_occt_messenger
+
+    with silence_occt_messenger():
+        shape = bd.import_step(str(path))
     children = list(getattr(shape, "children", None) or [])
     specs: list[PartSpec] = []
     if len(children) > 1:
@@ -197,13 +200,15 @@ def _import_dxf(path: Path, name: str, extrude_mm: float = 3.0) -> tuple[list[Pa
     doc = ezdxf.readfile(str(path))
     msp = doc.modelspace()
     edges: list[bd.Edge] = []
+    circle_wires: list[bd.Wire] = []
     for entity in msp:
         dxftype = entity.dxftype()
         try:
             if dxftype == "LINE":
                 s = entity.dxf.start
                 e = entity.dxf.end
-                edges.append(bd.Edge.make_line((s.x, s.y, 0.0), (e.x, e.y, 0.0)))
+                if math.dist((s.x, s.y), (e.x, e.y)) > 1e-6:
+                    edges.append(bd.Edge.make_line((s.x, s.y, 0.0), (e.x, e.y, 0.0)))
             elif dxftype == "LWPOLYLINE":
                 pts = [(float(p[0]), float(p[1]), 0.0) for p in entity.get_points("xy")]
                 if entity.closed and len(pts) >= 2:
@@ -214,28 +219,103 @@ def _import_dxf(path: Path, name: str, extrude_mm: float = 3.0) -> tuple[list[Pa
             elif dxftype == "CIRCLE":
                 c = entity.dxf.center
                 r = float(entity.dxf.radius)
-                wire = bd.Wire.make_circle(r, bd.Plane.XY.offset(0.0).shift_origin((c.x, c.y, 0.0)))
-                face = bd.Face(wire)
-                solid = bd.extrude(face, amount=extrude_mm)
-                return [PartSpec(id=slugify(name), name=name, shape=solid)], [], {}
+                if r > 1e-6:
+                    circle_wires.append(
+                        bd.Wire.make_circle(r, bd.Plane.XY.offset(0.0).shift_origin((c.x, c.y, 0.0)))
+                    )
+            elif dxftype == "ARC":
+                c = entity.dxf.center
+                r = float(entity.dxf.radius)
+                a0_deg = float(entity.dxf.start_angle)
+                a1_deg = float(entity.dxf.end_angle)
+                delta_deg = (a1_deg - a0_deg) % 360.0
+                if r > 1e-6 and delta_deg > 1e-4:
+                    a0 = math.radians(a0_deg)
+                    am = math.radians(a0_deg + delta_deg * 0.5)
+                    a1 = math.radians(a0_deg + delta_deg)
+                    p0 = (c.x + r * math.cos(a0), c.y + r * math.sin(a0), 0.0)
+                    pm = (c.x + r * math.cos(am), c.y + r * math.sin(am), 0.0)
+                    p1 = (c.x + r * math.cos(a1), c.y + r * math.sin(a1), 0.0)
+                    edges.append(bd.Edge.make_three_point_arc(p0, pm, p1))
+            elif dxftype in ("SPLINE", "ELLIPSE"):
+                pts = [(float(p.x), float(p.y), 0.0) for p in entity.flattening(0.25)]
+                for a, b in zip(pts, pts[1:]):
+                    if math.dist(a, b) > 1e-6:
+                        edges.append(bd.Edge.make_line(a, b))
         except Exception:
             continue
 
-    if not edges:
+    if not edges and not circle_wires:
         raise ValueError(f"No supported 2D geometry found in DXF: {path.name}")
 
-    wires = bd.Wire.combine(edges)
-    faces = []
-    for w in wires:
-        if w.is_closed:
+    closed_wires: list[bd.Wire] = list(circle_wires)
+    if edges:
+        for w in bd.Wire.combine(edges, tol=1e-3):
+            if w.is_closed:
+                closed_wires.append(w)
+
+    raw_faces: list[bd.Face] = []
+    for w in closed_wires:
+        try:
+            f = bd.Face(w)
+            if abs(float(f.area)) > 1e-6:
+                raw_faces.append(f)
+        except Exception:
+            continue
+
+    if raw_faces:
+        # Sort largest-first and subtract strictly contained inner faces as holes (supports islands/nesting).
+        raw_faces.sort(key=lambda f: abs(float(f.area)), reverse=True)
+        # Compute nesting depth for each face using bbox containment + is_inside check.
+        parents: list[int | None] = [None] * len(raw_faces)
+        depths: list[int] = [0] * len(raw_faces)
+        bboxes = [f.bounding_box() for f in raw_faces]
+        for i in range(len(raw_faces)):
+            bi = bboxes[i]
+            ci = raw_faces[i].center()
+            best_parent: int | None = None
+            for j in range(i):
+                bj = bboxes[j]
+                if (
+                    bj.min.X <= bi.min.X + 1e-4
+                    and bj.max.X >= bi.max.X - 1e-4
+                    and bj.min.Y <= bi.min.Y + 1e-4
+                    and bj.max.Y >= bi.max.Y - 1e-4
+                ):
+                    try:
+                        if raw_faces[j].is_inside((ci.X, ci.Y, ci.Z)):
+                            best_parent = j
+                    except Exception:
+                        # Fallback to point sampled on boundary when center coincides with a hole.
+                        try:
+                            sample = raw_faces[i].edges()[0].position_at(0.5)
+                            if raw_faces[j].is_inside((sample.X, sample.Y, sample.Z)):
+                                best_parent = j
+                        except Exception:
+                            pass
+            if best_parent is not None:
+                parents[i] = best_parent
+                depths[i] = depths[best_parent] + 1
+
+        # Even-depth faces are outer solids; odd-depth direct children are subtracted as holes.
+        solids: list[bd.Shape] = []
+        for i, f in enumerate(raw_faces):
+            if depths[i] % 2 != 0:
+                continue
+            outer = f
+            for k, p_idx in enumerate(parents):
+                if p_idx == i and depths[k] == depths[i] + 1:
+                    try:
+                        outer = outer - raw_faces[k]
+                    except Exception:
+                        continue
             try:
-                faces.append(bd.Face(w))
+                solids.append(bd.extrude(outer, amount=extrude_mm))
             except Exception:
                 continue
-    if faces:
-        solids = [bd.extrude(f, amount=extrude_mm) for f in faces]
-        shape = solids[0] if len(solids) == 1 else bd.Compound(children=solids)
-        return [PartSpec(id=slugify(name), name=name, shape=shape)], [], {}
+        if solids:
+            shape = solids[0] if len(solids) == 1 else bd.Compound(children=solids)
+            return [PartSpec(id=slugify(name), name=name, shape=shape)], [], {}
 
     # Fallback: build thin rectangle around extents if open wireframe
     comp = bd.Compound(children=edges)
@@ -304,10 +384,12 @@ def import_cad_file(
 
 def write_base64_blob_to_file(filename: str, base64_data: str, out_dir: Path) -> Path:
     """Decode a base64-encoded file blob safely to disk inside out_dir."""
-    out_dir.mkdir(parents=True, exist_ok=True)
     safe_name = Path(filename).name
     ext = Path(safe_name).suffix.lower()
+    if ext not in SUPPORTED_EXTENSIONS:
+        raise ValueError(f"Unsupported extension {ext!r}. Supported: {sorted(SUPPORTED_EXTENSIONS)}")
     stem = slugify(Path(safe_name).stem)
+    out_dir.mkdir(parents=True, exist_ok=True)
     dest = out_dir / f"{stem}{ext}"
     # Strip optional data URL prefix
     raw_b64 = base64_data.split(",", 1)[1] if "," in base64_data and base64_data.strip().startswith("data:") else base64_data

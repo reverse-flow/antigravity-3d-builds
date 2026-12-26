@@ -203,6 +203,9 @@ class StudioApp {
     // Initialize 3D scene & overlays
     this.cadScene = new CadScene(canvasHost, vcCube);
     this.feaViewer = new FeaViewer(this.cadScene, feaLegendHost);
+    this.feaViewer.setOnVisibilityChange(() => {
+      if (this.mode === "try" && !this.isFileViewer) this.renderSidePanel();
+    });
     this.physics = new PhysicsController(this.cadScene);
 
     this.cadScene.setOnSelectPart((pid) => {
@@ -383,6 +386,7 @@ class StudioApp {
             part_id: opts.partId,
             material: opts.material,
             infill_percent: opts.infillPercent,
+            layer_direction: opts.layerDirection,
             load_n: opts.loadN,
             load_axis: opts.loadAxis,
             fixed_selector: opts.fixedSelector,
@@ -401,6 +405,7 @@ class StudioApp {
         this.feaViewer.setVisible(show);
       },
       isFeaOverlayVisible: () => this.feaViewer.isVisible(),
+      getPhysicsState: () => ({ mode: this.physics.getMode(), paused: this.physics.isPaused() }),
     });
 
     this.buildPanel = new BuildPanel({
@@ -573,7 +578,12 @@ class StudioApp {
     this.emptyOverlay.style.display = proj && proj.parts.length > 0 ? "none" : "flex";
 
     if (proj) {
+      if (proj.id !== prevId && this.physics.getMode() !== "idle") {
+        this.physics.stop();
+      }
       this.cadScene.loadParts(proj.parts, fitCamera || proj.id !== prevId);
+      this.cadTools.setExplode(0);
+      if (this.activeTool === "explode") this.renderToolDrawer();
       this.cadScene.setPinMarkers(proj.pins ?? []);
       this.physics.setPhysicsState(proj.physics ?? null);
       if (proj.printBed) {
@@ -587,7 +597,9 @@ class StudioApp {
         this.feaViewer.loadResult(null, false);
       }
     } else {
+      if (this.physics.getMode() !== "idle") this.physics.stop();
       this.cadScene.loadParts([], false);
+      this.cadTools.setExplode(0);
       this.cadScene.setPinMarkers([]);
       this.feaViewer.loadResult(null, false);
     }
@@ -690,13 +702,13 @@ class StudioApp {
   private async handleGenerateDrawing(fmt: "pdf" | "dxf"): Promise<void> {
     if (!this.activeProject || this.bridge.isStandalone) return;
     try {
-      await this.bridge.callTool("cad_generate_drawing", {
+      const artifact = await this.bridge.callTool<ExportArtifactResult>("app_export_artifact", {
         project_id: this.activeProject.id,
-        formats: [fmt],
-        title: this.activeProject.name,
+        format: fmt,
       });
+      await this.bridge.downloadArtifact(artifact);
       await this.loadStudioState(this.activeProject.id);
-      showToast(`Generated ${fmt.toUpperCase()} drawing`, "ok");
+      showToast(`Generated & downloaded ${artifact.filename}`, "ok");
     } catch (err) {
       showToast(`Drawing failed: ${(err as Error).message}`, "error");
     }
@@ -841,16 +853,17 @@ class StudioApp {
     const cur = this.physics.getReplayTime();
     const playing = this.physics.isReplayPlaying();
 
+    const speed = this.physics.getReplaySpeed();
     this.replayBarEl.style.display = "flex";
     this.replayBarEl.innerHTML = `
       <button class="icon-btn" id="rp-play-btn" style="height:24px;min-width:24px;padding:0;">${playing ? ICONS.pause : ICONS.play}</button>
       <input type="range" id="rp-scrub" min="0" max="${dur || 1}" step="0.01" value="${cur}" style="flex:1;" />
       <span class="mono" id="rp-time" style="white-space:nowrap;">${cur.toFixed(2)} / ${dur.toFixed(2)}s</span>
       <select class="select-input mono" id="rp-speed" style="width:58px;height:22px;font-size:10.5px;">
-        <option value="0.25">0.25×</option>
-        <option value="0.5">0.5×</option>
-        <option value="1" selected>1×</option>
-        <option value="2">2×</option>
+        <option value="0.25" ${speed === 0.25 ? "selected" : ""}>0.25×</option>
+        <option value="0.5" ${speed === 0.5 ? "selected" : ""}>0.5×</option>
+        <option value="1" ${speed === 1 ? "selected" : ""}>1×</option>
+        <option value="2" ${speed === 2 ? "selected" : ""}>2×</option>
       </select>
     `;
 

@@ -5,10 +5,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import io
 import json
 import logging
 import mimetypes
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +27,7 @@ from .cad_adapter import (
     execute_model_code,
     export_obj_text,
 )
+from .exporters import silence_occt_messenger
 from .importer import import_cad_file, write_base64_blob_to_file
 from .models import BuildPlan, PartSpec, StudioState, get_material_props
 from .renderer import render_4view_sheet, render_section_view
@@ -144,32 +147,75 @@ def _overall_bbox(parts_data: list[dict[str, Any]]) -> dict[str, list[float]]:
     return {"min": mn, "max": mx, "size": sz}
 
 
+def _downscale_png_bytes(png: bytes, max_width: int) -> bytes:
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(png)) as img:
+            if img.width <= max_width:
+                buf = io.BytesIO()
+                img.save(buf, format="PNG", optimize=True)
+                return buf.getvalue()
+            new_h = max(1, int(round(img.height * (max_width / img.width))))
+            resized = img.resize((max_width, new_h), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            resized.save(buf, format="PNG", optimize=True)
+            return buf.getvalue()
+    except Exception:
+        return png
+
+
 def _model_result(
     summary_text: str,
     structured: dict[str, Any],
     images: list[bytes] | None = None,
 ) -> types.CallToolResult:
     plain = _to_plain(structured)
-    encoded = json.dumps(plain, ensure_ascii=False).encode("utf-8")
-    if len(encoded) > MAX_MODEL_PAYLOAD_BYTES:
-        logger.warning("Truncating oversized structuredContent (%d bytes)", len(encoded))
+    text_bytes = len(summary_text.encode("utf-8"))
+    struct_bytes = len(json.dumps(plain, ensure_ascii=False).encode("utf-8"))
+    valid_imgs = [png for png in (images or []) if png]
+    b64_imgs = [base64.b64encode(png).decode("ascii") for png in valid_imgs]
+    img_bytes = sum(len(s) for s in b64_imgs)
+
+    if text_bytes + struct_bytes + img_bytes > MAX_MODEL_PAYLOAD_BYTES:
+        logger.warning(
+            "Model payload exceeds budget (%d text + %d structured + %d images > %d); compacting",
+            text_bytes,
+            struct_bytes,
+            img_bytes,
+            MAX_MODEL_PAYLOAD_BYTES,
+        )
         plain = {
             k: v
             for k, v in plain.items()
             if k not in ("mesh", "mujocoFrames", "positions", "normals", "indices", "parts")
         }
         plain["truncated"] = True
+        struct_bytes = len(json.dumps(plain, ensure_ascii=False).encode("utf-8"))
+
+        # If images still blow past the budget, progressively downscale, then drop secondary images.
+        for target_w in (960, 640, 480):
+            if text_bytes + struct_bytes + img_bytes <= MAX_MODEL_PAYLOAD_BYTES:
+                break
+            valid_imgs = [_downscale_png_bytes(png, target_w) for png in valid_imgs]
+            b64_imgs = [base64.b64encode(png).decode("ascii") for png in valid_imgs]
+            img_bytes = sum(len(s) for s in b64_imgs)
+        while len(b64_imgs) > 1 and text_bytes + struct_bytes + img_bytes > MAX_MODEL_PAYLOAD_BYTES:
+            removed = b64_imgs.pop()
+            img_bytes -= len(removed)
+        if b64_imgs and text_bytes + struct_bytes + img_bytes > MAX_MODEL_PAYLOAD_BYTES:
+            b64_imgs = []
+            plain["imagesOmitted"] = True
 
     content: list[types.ContentBlock] = [types.TextContent(type="text", text=summary_text)]
-    for png in images or []:
-        if png:
-            content.append(
-                types.ImageContent(
-                    type="image",
-                    data=base64.b64encode(png).decode("ascii"),
-                    mime_type="image/png",
-                )
+    for b64 in b64_imgs:
+        content.append(
+            types.ImageContent(
+                type="image",
+                data=b64,
+                mime_type="image/png",
             )
+        )
     return types.CallToolResult(content=content, structured_content=plain, is_error=False)
 
 
@@ -193,7 +239,7 @@ def _error_result(message: str) -> types.CallToolResult:
 
 
 class StudioRuntime:
-    """Holds project storage, plugin paths, and in-memory geometry caches."""
+    """Holds project storage, plugin paths, and thread-safe in-memory geometry caches."""
 
     def __init__(self, plugin_root: Path, data_dir: Path | None = None, workspace_dir: Path | None = None) -> None:
         self.plugin_root = plugin_root.resolve()
@@ -202,6 +248,18 @@ class StudioRuntime:
         self._shapes: dict[str, dict[str, Any]] = {}
         self._trimeshes: dict[str, dict[str, trimesh.Trimesh]] = {}
         self._joints: dict[str, list[dict[str, Any]]] = {}
+        self._cache_lock = threading.RLock()
+        self._locks_guard = threading.Lock()
+        self._project_locks: dict[str, threading.RLock] = {}
+
+    def project_lock(self, project_id: str | None) -> threading.RLock:
+        key = slugify(project_id) if project_id else "__global__"
+        with self._locks_guard:
+            lock = self._project_locks.get(key)
+            if lock is None:
+                lock = threading.RLock()
+                self._project_locks[key] = lock
+            return lock
 
     def read_ui_resource(self, uri: str) -> str:
         if uri == STUDIO_URI:
@@ -233,9 +291,10 @@ class StudioRuntime:
         trimeshes: dict[str, trimesh.Trimesh],
     ) -> dict[str, Any]:
         sid = slugify(project_id)
-        self._shapes[sid] = shapes_map
-        self._trimeshes[sid] = trimeshes
-        self._joints[sid] = joints_dicts
+        with self._cache_lock:
+            self._shapes[sid] = shapes_map
+            self._trimeshes[sid] = trimeshes
+            self._joints[sid] = joints_dicts
 
         self.store.save_cache(project_id, "parts.json", parts_data)
         self.store.save_cache(project_id, "joints.json", joints_dicts)
@@ -260,31 +319,36 @@ class StudioRuntime:
 
     def _load_joints(self, project_id: str) -> list[dict[str, Any]]:
         sid = slugify(project_id)
-        if sid in self._joints:
-            return self._joints[sid]
+        with self._cache_lock:
+            if sid in self._joints:
+                return list(self._joints[sid])
         data = self.store.load_cache(project_id, "joints.json", [])
         return data if isinstance(data, list) else []
 
     def _load_shapes(self, project_id: str) -> dict[str, Any]:
         sid = slugify(project_id)
-        if sid in self._shapes and self._shapes[sid]:
-            return self._shapes[sid]
+        with self._cache_lock:
+            if sid in self._shapes and self._shapes[sid]:
+                return dict(self._shapes[sid])
         loaded: dict[str, Any] = {}
         parts = self._load_parts_data(project_id)
         for p in parts:
             sp = p.get("stepPath")
             if sp and Path(sp).is_file():
                 try:
-                    loaded[p["id"]] = bd.import_step(sp)
+                    with silence_occt_messenger():
+                        loaded[p["id"]] = bd.import_step(sp)
                 except Exception as exc:
                     logger.warning("Failed loading cached STEP %s: %s", sp, exc)
-        self._shapes[sid] = loaded
-        return loaded
+        with self._cache_lock:
+            self._shapes[sid] = loaded
+        return dict(loaded)
 
     def _load_trimeshes(self, project_id: str) -> dict[str, trimesh.Trimesh]:
         sid = slugify(project_id)
-        if sid in self._trimeshes and self._trimeshes[sid]:
-            return self._trimeshes[sid]
+        with self._cache_lock:
+            if sid in self._trimeshes and self._trimeshes[sid]:
+                return dict(self._trimeshes[sid])
         loaded: dict[str, trimesh.Trimesh] = {}
         parts = self._load_parts_data(project_id)
         for p in parts:
@@ -309,8 +373,9 @@ class StudioRuntime:
                     faces=np.array(idx, dtype=np.int64).reshape(-1, 3),
                     process=False,
                 )
-        self._trimeshes[sid] = loaded
-        return loaded
+        with self._cache_lock:
+            self._trimeshes[sid] = loaded
+        return dict(loaded)
 
     def _rebuild_from_disk(self, project_id: str, summary: str, render_section: bool = False) -> dict[str, Any]:
         code = self.store.load_model_code(project_id)
@@ -327,6 +392,7 @@ class StudioRuntime:
             sketches=sketches,
             project_name=meta.get("name") or project_id,
             parts_cache_dir=self.store.parts_cache_dir(project_id),
+            project_dir=self.store.project_dir(project_id),
         )
         if res.params:
             self.store.save_params(project_id, res.params, mark_stale=True)
@@ -555,7 +621,8 @@ class StudioRuntime:
             if shape is None:
                 raise FileNotFoundError(f"No STEP file cached for part '{target['id']}'.")
             step_path = self.store.parts_cache_dir(project_id) / f"{target['id']}.step"
-            bd.export_step(shape, str(step_path))
+            with silence_occt_messenger():
+                bd.export_step(shape, str(step_path))
             target["stepPath"] = str(step_path)
 
         mat = material or target.get("material") or "PLA"
@@ -820,12 +887,13 @@ class StudioRuntime:
                 imported["partSpecs"],
                 parts_cache_dir=self.store.parts_cache_dir(pid),
             )
-            # Save wrapper model.py so rebuilds/version restores work
+            # Save portable wrapper model.py so rebuilds/version restores work across moved workspaces
             wrapper = (
                 "from pathlib import Path\n"
                 "from agy_3d_builds.importer import import_cad_file\n"
                 "from agy_3d_builds.models import BuildOutput\n\n"
-                f"_imp = import_cad_file(Path({str(dest_src)!r}), name={model_name!r})\n"
+                "_base = Path(PROJECT_DIR) if 'PROJECT_DIR' in globals() and PROJECT_DIR else Path(__file__).resolve().parent\n"
+                f"_imp = import_cad_file(_base / 'imports' / {dest_src.name!r}, name={model_name!r})\n"
                 "result = BuildOutput(parts=_imp['partSpecs'], description='Imported CAD file')\n"
             )
             self.store.save_model_code(pid, wrapper)
@@ -1167,6 +1235,7 @@ def _build_tool_list() -> list[types.Tool]:
                     "part_id": {"type": "string"},
                     "material": {"type": "string"},
                     "infill_percent": {"type": "number"},
+                    "layer_direction": {"type": "string", "default": "xy"},
                     "load_n": {"type": "number"},
                     "load_axis": {"type": "array", "items": {"type": "number"}},
                     "fixed_selector": {"type": "string"},
@@ -1301,6 +1370,14 @@ def create_server(plugin_root: Path, data_dir: Path | None = None, workspace_dir
 
 
 def _dispatch_tool(rt: StudioRuntime, name: str, args: dict[str, Any]) -> types.CallToolResult:
+    pid = args.get("project_id")
+    if isinstance(pid, str) and pid.strip():
+        with rt.project_lock(pid):
+            return _dispatch_tool_unlocked(rt, name, args)
+    return _dispatch_tool_unlocked(rt, name, args)
+
+
+def _dispatch_tool_unlocked(rt: StudioRuntime, name: str, args: dict[str, Any]) -> types.CallToolResult:
     # ---------------- Model-facing tools ----------------
     if name == "cad_open_studio":
         pid = args.get("project_id")
@@ -1571,7 +1648,28 @@ def _dispatch_tool(rt: StudioRuntime, name: str, args: dict[str, Any]) -> types.
         extrude_mm = args.get("extrude_mm")
         if extrude_mm is not None and float(extrude_mm) > 0:
             code = build_sketch_extrude_code(sketch, extrude_mm=float(extrude_mm))
-            rt.build_model(pid, code=code, params=[{"name": "extrude_mm", "label": "Extrude Depth", "value": float(extrude_mm), "min": 1, "max": 200, "step": 1, "unit": "mm", "part": sname}], description=f"Extruded sketch {sname}")
+            existing_params = rt.store.load_params(pid)
+            extrude_def = {
+                "name": "extrude_mm",
+                "label": "Extrude Depth",
+                "value": float(extrude_mm),
+                "min": 1,
+                "max": 200,
+                "step": 1,
+                "unit": "mm",
+                "part": sname,
+            }
+            merged_params = []
+            found = False
+            for p in existing_params:
+                if p.get("name") == "extrude_mm":
+                    merged_params.append({**p, **extrude_def})
+                    found = True
+                else:
+                    merged_params.append(p)
+            if not found:
+                merged_params.append(extrude_def)
+            rt.build_model(pid, code=code, params=merged_params, description=f"Extruded sketch {sname}")
         return _app_result(rt.get_studio_state(pid))
 
     if name == "app_save_pin":
@@ -1609,11 +1707,13 @@ def _dispatch_tool(rt: StudioRuntime, name: str, args: dict[str, Any]) -> types.
         vec = [float(a) / mag * load_n for a in axis]
         fixed_sel = str(args.get("fixed_selector") or "min_x")
         load_sel = str(args.get("load_selector") or "max_x")
+        layer_dir = str(args.get("layer_direction") or "xy")
         res = rt.run_stress_test(
             project_id=args["project_id"],
             part_id=args.get("part_id"),
             material=args.get("material"),
             infill_percent=float(args.get("infill_percent", 100.0)),
+            layer_direction=layer_dir,
             fixed_faces=[{"selector": fixed_sel}],
             loads=[{"type": "force", "selector": load_sel, "vector_N": vec}],
         )
